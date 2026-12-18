@@ -26,3 +26,8 @@ describe('command execution stages', () => {
     expect(commandRecordPresentation({ status: 'unexpected' }).color).not.toBe('success')
   })
 })
+
+it('does not allow a positive stage to override a rejection or expiry', () => {
+  expect(commandRecordPresentation({ status: 'rejected', stage: 'completed' })).toEqual(STAGE_MAP.failed)
+  expect(commandRecordPresentation({ status: 'success', data: { stage: 'expired' } })).toEqual(STAGE_MAP.timeout)
+})

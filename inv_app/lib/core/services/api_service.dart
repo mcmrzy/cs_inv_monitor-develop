@@ -133,6 +133,9 @@ class ApiService {
       case DioExceptionType.cancel:
         return const NetworkFailure('Request cancelled');
       case DioExceptionType.connectionError:
+        if (e.error == 'OFFLINE_MODE') {
+          return const NetworkFailure('Offline mode is active');
+        }
         return const NetworkFailure('No internet connection');
       default:
         return const NetworkFailure('Network error');

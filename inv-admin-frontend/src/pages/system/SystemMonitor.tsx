@@ -12,7 +12,7 @@ import {
   ReloadOutlined, CheckCircleOutlined, WarningOutlined, CloseCircleOutlined,
   CloudServerOutlined, ApiOutlined, DatabaseOutlined, ClusterOutlined,
   DeleteOutlined, RedoOutlined, ThunderboltOutlined,
-  DownloadOutlined, SearchOutlined, FundViewOutlined,
+  DownloadOutlined, FundViewOutlined,
 } from '@ant-design/icons'
 import ReactECharts from '@/lib/echarts'
 
@@ -247,7 +247,7 @@ const DataPipelineTab: React.FC = () => {
   })
 
   const {
-    data: metricsData, isLoading: metricsLoading, error: metricsError, refetch: refetchMetrics,
+    data: metricsData, error: metricsError, refetch: refetchMetrics,
   } = useQuery({
     queryKey: ['pipeline-metrics'],
     queryFn: getPipelineMetrics,
@@ -290,15 +290,18 @@ const DataPipelineTab: React.FC = () => {
   const health: PipelineHealthResponse | undefined = healthData
   const metrics: PipelineMetricsResponse | undefined = metricsData
 
-  const messageRate = sseEvent?.message_rate ?? metrics?.message_rate ?? 0
-  const onlineDevices = sseEvent?.online_devices ?? health?.summary?.online_devices ?? 0
-  const totalDevices = sseEvent?.total_devices ?? health?.summary?.total_devices ?? 0
-  const dlqPending = sseEvent?.dlq_pending ?? dlqData?.total ?? 0
+  const live = sseConnected && sseEvent?.timestamp && Math.abs(Date.now() - Date.parse(sseEvent.timestamp)) < 45_000 ? sseEvent : null
+  const messageRate = live ? live.message_rate : metricsError ? null : metrics?.message_rate
+  const onlineDevices = live?.online_devices ?? health?.summary?.online_devices ?? 0
+  const totalDevices = live?.total_devices ?? health?.summary?.total_devices ?? 0
+  const dlqPending = typeof live?.dlq_pending === 'number' ? live.dlq_pending : dlqData?.total ?? 0
 
   const connectionRate = totalDevices > 0 ? Math.round((onlineDevices / totalDevices) * 100) : 0
-  const kafkaLag = metrics?.kafka_lag ?? 0
-  const cmdSuccessRate = metrics?.commands_success_rate ?? 0
-  const cmdExpired = metrics?.commands_expired ?? 0
+  const kafkaLag = live ? live.kafka_lag : metricsError ? null : metrics?.kafka_lag
+  const cmdSuccessRate = metricsError ? null : metrics?.commands_success_rate
+  const cmdExpired = metricsError ? null : metrics?.commands_expired
+  const timeoutPercent = cmdExpired != null && metrics?.commands_sent && metrics.commands_sent > 0
+    ? (100 * cmdExpired / metrics.commands_sent).toFixed(1) + '%' : null
 
   const dlqColumns: ProColumns<DLQItem>[] = [
     { title: 'ID', dataIndex: 'id', width: 120, ellipsis: true },
@@ -406,20 +409,20 @@ const DataPipelineTab: React.FC = () => {
         </Col>
         <Col xs={24} md={8}>
           <ProCard title={t('system.messageThroughput')}>
-            <Statistic value={messageRate} precision={1} suffix={t('system.messagesPerSecond')}
+            <Statistic value={messageRate ?? '—'} precision={1} suffix={messageRate == null ? undefined : t('system.messagesPerSecond')}
               valueStyle={{ color: '#4f6ef7' }} prefix={<ThunderboltOutlined />} />
             <div style={{ marginTop: 8 }}>
               <Badge status={sseConnected ? 'processing' : 'default'}
-                text={sseConnected ? t('system.sseRealtimePushing') : t('system.waitingForData')} />
+                text={messageRate == null ? t('system.noSample') : live ? t('system.sseRealtimePushing') : t('system.waitingForData')} />
             </div>
           </ProCard>
         </Col>
         <Col xs={24} md={8}>
           <ProCard title={t('system.kafkaConsumerLag')}>
-            <Statistic value={kafkaLag} valueStyle={{ color: lagColor(kafkaLag) }} prefix={<ClusterOutlined />} />
+            <Statistic value={kafkaLag ?? '—'} valueStyle={{ color: kafkaLag == null ? undefined : lagColor(kafkaLag) }} prefix={<ClusterOutlined />} />
             <div style={{ marginTop: 8 }}>
               <Text type="secondary">
-                {kafkaLag < 100 ? t('system.lagNormal') : kafkaLag <= 1000 ? t('system.lagSlight') : t('system.lagSevere')}
+                {kafkaLag == null ? t('system.noSample') : kafkaLag < 100 ? t('system.lagNormal') : kafkaLag <= 1000 ? t('system.lagSlight') : t('system.lagSevere')}
               </Text>
             </div>
           </ProCard>
@@ -429,11 +432,15 @@ const DataPipelineTab: React.FC = () => {
       <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
         <Col xs={24} md={12}>
           <ProCard title={t('system.commandDeliveryRate')}>
-            <Progress type="dashboard" percent={cmdSuccessRate}
-              strokeColor={commandRateColor(cmdSuccessRate)} size={120} />
+            {cmdSuccessRate == null ? <Text type="secondary">{t('system.noSample')}</Text> : <Progress type="dashboard" percent={Number(cmdSuccessRate.toFixed(1))}
+              strokeColor={commandRateColor(cmdSuccessRate)} size={120} />}
+            <div>{t('system.verifiedRate')} {metricsError || metrics?.commands_applied_rate == null ? '—' : metrics.commands_applied_rate.toFixed(1) + '%'}</div>
+            <div>{t('system.sampleCount')} {metricsError ? '—' : metrics?.commands_sent ?? '—'}</div>
             <div style={{ marginTop: 12, textAlign: 'center' }}>
               <Text type="secondary">
-                {t('system.timeout')}: <Text type={cmdExpired > 0 ? 'danger' : 'secondary'}>{cmdExpired}</Text>
+                {t('system.timeout')}: <Text type={cmdExpired && cmdExpired > 0 ? 'danger' : 'secondary'}>
+                  {cmdExpired ?? '—'}{timeoutPercent && ' (' + timeoutPercent + ')'}
+                </Text>
               </Text>
             </div>
           </ProCard>

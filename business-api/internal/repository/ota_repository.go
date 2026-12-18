@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"inv-api-server/internal/model"
+	"inv-api-server/internal/otarelease"
 	"inv-api-server/pkg/timezone"
 
 	"github.com/jackc/pgx/v5"
@@ -86,20 +87,28 @@ func (r *OTARepository) CreateFirmware(ctx context.Context, f *model.Firmware) e
 // PublishFirmware 将固件置为 published，并写入发布策略（范围/灰度/回退目标）。
 // 已 published 时幂等不刷新 published_at；从 draft/disabled 重新发布时刷新 published_at=NOW()。
 func (r *OTARepository) PublishFirmware(ctx context.Context, id int64, actorID int64, opts model.FirmwarePublishOptions) error {
+	return r.PublishWithSigner(ctx, id, actorID, opts, nil)
+}
+
+func (r *OTARepository) PublishWithSigner(ctx context.Context, id int64, actorID int64, opts model.FirmwarePublishOptions, sign PanelSigner) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err = validateFirmwareRollbackTx(ctx, tx, id, opts.RollbackToFirmwareID); err != nil {
+	var locked model.Firmware
+	if err = validateFirmwareRollbackTx(ctx, tx, id, opts.RollbackToFirmwareID, &locked); err != nil {
 		return err
 	}
 	if opts.RolloutPercent < 0 || opts.RolloutPercent > 100 {
-		opts.RolloutPercent = 100
+		return errors.New("invalid firmware rollout percentage")
 	}
 	if opts.RolloutType != "device" {
 		opts.RolloutType = "all"
 		opts.RolloutTargets = ""
+	}
+	if err = preparePanelRelease(ctx, tx, locked, sign); err != nil {
+		return err
 	}
 	_, err = tx.Exec(ctx, `
 		UPDATE firmware_versions
@@ -130,11 +139,15 @@ func (r *OTARepository) UpdateFirmwareRollout(ctx context.Context, id int64, opt
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err = validateFirmwareRollbackTx(ctx, tx, id, opts.RollbackToFirmwareID); err != nil {
+	var locked model.Firmware
+	if err = validateFirmwareRollbackTx(ctx, tx, id, opts.RollbackToFirmwareID, &locked); err != nil {
 		return err
 	}
 	if opts.RolloutPercent < 0 || opts.RolloutPercent > 100 {
-		opts.RolloutPercent = 100
+		return errors.New("invalid firmware rollout percentage")
+	}
+	if opts.RolloutPercent > 0 && !validPanelRelease(&locked) {
+		return errors.New("面板固件缺少有效签名，请停用后重新发布")
 	}
 	if opts.RolloutType != "device" {
 		opts.RolloutType = "all"
@@ -145,7 +158,7 @@ func (r *OTARepository) UpdateFirmwareRollout(ctx context.Context, id int64, opt
 		SET rollout_percent = $2,
 		    rollout_type = $3,
 		    rollout_targets = $4,
-		    rollback_to_firmware_id = COALESCE($5, rollback_to_firmware_id),
+		    rollback_to_firmware_id = $5,
 		    updated_at = NOW()
 		WHERE id = $1 AND release_status = 'published'
 	`, id, opts.RolloutPercent, opts.RolloutType, opts.RolloutTargets, opts.RollbackToFirmwareID)
@@ -157,8 +170,8 @@ func (r *OTARepository) UpdateFirmwareRollout(ctx context.Context, id int64, opt
 
 // firmwareEligibleForDevice 判断设备是否在固件发布范围内（scope + 确定性灰度）
 func firmwareEligibleForDevice(f *model.Firmware, sn string) bool {
-	if f == nil || sn == "" {
-		return f != nil
+	if f == nil || sn == "" || f.RolloutPercent < 1 || f.RolloutPercent > 100 {
+		return false
 	}
 	if f.RolloutType == "device" {
 		targets := strings.Split(f.RolloutTargets, ",")
@@ -208,10 +221,17 @@ func (r *OTARepository) DisableFirmware(ctx context.Context, id int64, actorID i
 	return err
 }
 
+// Only pass internal SQL aliases and expressions here, never request values.
+// The per-device verdict rechecks the profile, signature and rollout after selection.
+func firmwareModelSQL(alias, device string) string {
+	return "(" + alias + ".model=" + device + " OR (" + alias + ".model='" + otarelease.UnifiedScope +
+		"' AND " + alias + ".target_chip='esp' AND " + device + " IN ('" + strings.Join(otarelease.PanelModels(), "','") + "')))"
+}
+
 // ListPublishedFirmwareForDevice 返回设备型号下、指定芯片（可选）且在发布范围内的已发布固件
 func (r *OTARepository) ListPublishedFirmwareForDevice(ctx context.Context, sn, target string) ([]model.Firmware, error) {
 	rows, err := r.db.Query(ctx, `SELECT `+firmwareSelectCols("f")+` FROM firmware_versions f
- JOIN devices d ON d.model=f.model AND d.deleted_at IS NULL
+ JOIN devices d ON `+firmwareModelSQL("f", "d.model")+` AND d.deleted_at IS NULL
  WHERE d.sn=$1 AND f.release_status='published' AND f.status=1 AND ($2='' OR f.target_chip=$2)
  ORDER BY f.published_at DESC NULLS LAST,f.id DESC`, sn, target)
 	if err != nil {
@@ -233,12 +253,15 @@ func (r *OTARepository) ListPublishedFirmwareForDevice(ctx context.Context, sn, 
 	}
 	out := []model.Firmware{}
 	for _, f := range candidates {
-		if _, err = validateFirmwareForDevice(ctx, r.db, sn, &f, false); err == nil {
+		metadata, checkErr := validateFirmwareForDevice(ctx, r.db, sn, &f, false)
+		if checkErr == nil {
+			// Existing App and panel catalogs require the actual device model.
+			f.Model = metadata.Model
 			out = append(out, f)
 		} else {
 			var e *OTAEligibilityError
-			if !errors.As(err, &e) && !errors.Is(err, ErrFirmwareNotPublished) && !errors.Is(err, ErrFirmwareOutsideRollout) {
-				return nil, err
+			if !errors.As(checkErr, &e) && !errors.Is(checkErr, ErrFirmwareNotPublished) && !errors.Is(checkErr, ErrFirmwareOutsideRollout) {
+				return nil, checkErr
 			}
 		}
 	}
@@ -249,11 +272,11 @@ func (r *OTARepository) ListFirmware(ctx context.Context, modelFilter string) ([
 	// 管理端列表返回全部发布生命周期状态（draft/published/disabled）
 	query := `
 		SELECT ` + firmwareSelectCols("") + `
-		FROM firmware_versions WHERE TRUE
+		FROM firmware_versions f WHERE TRUE
 	`
 	args := []interface{}{}
 	if modelFilter != "" {
-		query += " AND model = $1"
+		query += " AND " + firmwareModelSQL("f", "$1")
 		args = append(args, modelFilter)
 	}
 	query += " ORDER BY created_at DESC"
@@ -827,8 +850,16 @@ func (r *OTARepository) GetLatestMainVersion(ctx context.Context, targetChip str
 
 // ========== App版本管理 ==========
 
-// GetLatestAppVersion 获取指定平台的最新App版本
+// GetLatestAppVersion only returns releases visible to all installations.
 func (r *OTARepository) GetLatestAppVersion(ctx context.Context, platform string) (*model.AppVersion, error) {
+	return r.GetAppVersionForRollout(ctx, platform, 100)
+}
+
+// Filter before sorting so a paused or ineligible release cannot hide a stable upgrade.
+func (r *OTARepository) GetAppVersionForRollout(ctx context.Context, platform string, threshold int) (*model.AppVersion, error) {
+	if threshold < 1 || threshold > 100 {
+		return nil, errors.New("invalid installation rollout threshold")
+	}
 	var v model.AppVersion
 	err := r.db.QueryRow(ctx, `
 		SELECT id, platform, version_code, version_name, 
@@ -840,9 +871,10 @@ func (r *OTARepository) GetLatestAppVersion(ctx context.Context, platform string
 		       COALESCE(min_sdk,0), COALESCE(target_sdk,0)
 		FROM app_versions
 		WHERE platform = $1 AND status = 1 AND COALESCE(is_rolled_back, FALSE) = FALSE
-		ORDER BY version_code DESC
+         AND COALESCE(rollout_percentage,100) BETWEEN $2 AND 100
+        ORDER BY version_code DESC, id DESC
 		LIMIT 1
-	`, platform).Scan(&v.ID, &v.Platform, &v.VersionCode, &v.VersionName,
+	`, platform, threshold).Scan(&v.ID, &v.Platform, &v.VersionCode, &v.VersionName,
 		&v.DownloadURL, &v.FileSize, &v.FileMD5,
 		&v.Changelog, &v.IsForce, &v.MinSupportedVersion,
 		&v.RolloutPercentage, &v.IsRolledBack, &v.RolledBackAt,
@@ -857,6 +889,9 @@ func (r *OTARepository) GetLatestAppVersion(ctx context.Context, platform string
 
 // CreateAppVersion 创建App版本
 func (r *OTARepository) CreateAppVersion(ctx context.Context, v *model.AppVersion) error {
+	if v.RolloutPercentage < 0 || v.RolloutPercentage > 100 {
+		return errors.New("invalid app rollout percentage")
+	}
 	return r.db.QueryRow(ctx, `
 		INSERT INTO app_versions (platform, version_code, version_name, download_url, file_size, file_md5,
 		                          changelog, is_force, min_supported_version, rollout_percentage, status, created_by,
@@ -913,6 +948,9 @@ func (r *OTARepository) ListAppVersions(ctx context.Context, platform string) ([
 
 // UpdateAppVersionRollout 更新App版本灰度比例
 func (r *OTARepository) UpdateAppVersionRollout(ctx context.Context, id int64, percentage int) error {
+	if percentage < 0 || percentage > 100 {
+		return errors.New("invalid app rollout percentage")
+	}
 	_, err := r.db.Exec(ctx, "UPDATE app_versions SET rollout_percentage = $1, updated_at = NOW() WHERE id = $2", percentage, id)
 	return err
 }
@@ -925,6 +963,9 @@ func (r *OTARepository) RollbackAppVersion(ctx context.Context, id int64) error 
 
 // RestoreAppVersion 恢复已回滚的App版本
 func (r *OTARepository) RestoreAppVersion(ctx context.Context, id int64, percentage int) error {
+	if percentage < 0 || percentage > 100 {
+		return errors.New("invalid app rollout percentage")
+	}
 	_, err := r.db.Exec(ctx, "UPDATE app_versions SET is_rolled_back = FALSE, rolled_back_at = NULL, rollout_percentage = $1, updated_at = NOW() WHERE id = $2", percentage, id)
 	return err
 }
@@ -1419,7 +1460,7 @@ func (r *OTARepository) GetSuccessfulUpgradesByPackage(ctx context.Context, pack
 func (r *OTARepository) FindFirmwareByVersion(ctx context.Context, deviceModel, version, targetChip string, _ ...string) (*model.Firmware, error) {
 	var f model.Firmware
 	err := scanFirmware(r.db.QueryRow(ctx, `SELECT `+firmwareSelectCols("f")+` FROM firmware_versions f
- WHERE f.model=$1 AND f.version=$2 AND f.target_chip=$3 AND f.release_status='published' AND f.status=1
+ WHERE `+firmwareModelSQL("f", "$1")+` AND f.version=$2 AND f.target_chip=$3 AND f.release_status='published' AND f.status=1
  ORDER BY f.published_at DESC NULLS LAST,f.id DESC LIMIT 1`, deviceModel, version, targetChip), &f)
 	if err != nil {
 		return nil, err
@@ -1643,7 +1684,7 @@ func (r *OTARepository) CreateTaskFromAppTrigger(ctx context.Context, userID int
 		}
 		taskName = fmt.Sprintf("升级到 %s", fw.Version)
 		taskType = model.TaskTypeSingle
-		deviceModel = fw.Model
+		deviceModel = device.Model
 		fwID = &fw.ID
 		targetVersion = fw.Version
 		items = []model.UpgradePackageItem{{
@@ -1757,7 +1798,7 @@ func (r *OTARepository) CreateTaskFromLocalOTA(ctx context.Context, userID int64
 	if len(firmwareIDs) > 0 && firmwareIDs[0] > 0 {
 		err = scanFirmware(tx.QueryRow(ctx, `SELECT `+firmwareSelectCols("f")+` FROM firmware_versions f WHERE f.id=$1 FOR SHARE`, firmwareIDs[0]), &f)
 	} else {
-		err = scanFirmware(tx.QueryRow(ctx, `SELECT `+firmwareSelectCols("f")+` FROM firmware_versions f WHERE f.model=$1 AND f.target_chip=$2 AND f.version=$3 AND f.release_status='published' AND f.status=1 ORDER BY f.published_at DESC NULLS LAST,f.id DESC LIMIT 1 FOR SHARE`, d.Model, targetChip, newVersion), &f)
+		err = scanFirmware(tx.QueryRow(ctx, `SELECT `+firmwareSelectCols("f")+` FROM firmware_versions f WHERE `+firmwareModelSQL("f", "$1")+` AND f.target_chip=$2 AND f.version=$3 AND f.release_status='published' AND f.status=1 ORDER BY f.published_at DESC NULLS LAST,f.id DESC LIMIT 1 FOR SHARE`, d.Model, targetChip, newVersion), &f)
 	}
 	if err != nil {
 		return 0, err
@@ -2098,11 +2139,11 @@ func (r *OTARepository) GetDevicesByFirmwareVersion(ctx context.Context, deviceM
 		SELECT sn, COALESCE(model,''), COALESCE(firmware_arm,''), COALESCE(firmware_esp,''),
 		       COALESCE(firmware_dsp,''), COALESCE(firmware_bms,''), COALESCE(main_version,''), COALESCE(hardware_version,'')
 		FROM devices
-		WHERE model = $1 AND %s = $2 AND deleted_at IS NULL
+		WHERE model = ANY($1::text[]) AND %s = $2 AND deleted_at IS NULL
 		ORDER BY sn
 	`, col)
 
-	rows, err := r.db.Query(ctx, query, deviceModel, firmwareVersion)
+	rows, err := r.db.Query(ctx, query, otarelease.DeviceModels(deviceModel, targetChip), firmwareVersion)
 	if err != nil {
 		return nil, err
 	}

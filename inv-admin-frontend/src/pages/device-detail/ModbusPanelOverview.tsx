@@ -31,7 +31,10 @@ function readNumber(realtime: Record<string, unknown>, ...keys: string[]): numbe
 }
 
 function valueWithUnit(value: number | null, unit: string): string {
-  return value == null ? '—' : `${value} ${unit}`
+  if (value == null || !Number.isFinite(value)) return '—'
+  // Preserve hundredths where reported, without float noise or negative zero.
+  const display = Number(value.toFixed(2))
+  return `${display}${unit === '%' ? '' : ' '}${unit}`
 }
 
 function powerLabel(value: number | null): string {
@@ -61,7 +64,7 @@ export default function ModbusPanelOverview({ sn }: { sn: string }) {
   const batteryCurrent = read('battery_current', 'battery.current', 'bat.battery_current')
   const gridPower = measuredGridPower(readings)
   const gridLabel = gridPower == null ? '—' : formatSignedPower(gridPower)
-  const hasSample = sampleTimeKnown || [pvPower, load, soc, gridPower].some((value) => value != null)
+  const hasSample = sampleTimeKnown || [pvPower, load, soc, gridPower, batteryVoltage, batteryCurrent].some((value) => value != null)
   const groups = [
     {
       key: 'pv', title: t('deviceDetail.energy.pvCard'), icon: <SunOutlined />,
@@ -134,23 +137,19 @@ export default function ModbusPanelOverview({ sn }: { sn: string }) {
         <>
           <Row gutter={[12, 12]}>
             <Col xs={24} md={12}>
-              <Card style={{
-                height: '100%', color: token.colorWhite,
-                background: 'linear-gradient(120deg, #10283c, #15554f)', borderColor: 'transparent',
-              }}>
+              <Card style={{ height: '100%' }}>
                 <Statistic
-                  title={<span style={{ color: '#bfe8db' }}><SunOutlined /> {t('deviceDetail.realtime.pvPower')}</span>}
+                  title={<span><SunOutlined style={{ color: token.colorWarning }} /> {t('deviceDetail.realtime.pvPower')}</span>}
                   value={powerLabel(pvPower)}
-                  valueStyle={{ color: token.colorWhite, fontSize: 32, fontWeight: 600 }}
                 />
-                <div style={{ color: '#cfe7ea', marginTop: 8 }}>
-                  {t('deviceDetail.energy.loadCard')} · {powerLabel(load)}
+                <div style={{ marginTop: 8 }}>
+                  <Typography.Text type="secondary">{t('deviceDetail.energy.loadCard')} · {powerLabel(load)}</Typography.Text>
                 </div>
               </Card>
             </Col>
             <Col xs={24} sm={12} md={6}>
               <Card style={{ height: '100%' }}>
-                <Statistic title={t('deviceDetail.modbus.batterySoc')} value={soc == null ? '—' : `${soc}%`} />
+                <Statistic title={t('deviceDetail.modbus.batterySoc')} value={valueWithUnit(soc, '%')} />
                 {soc != null && soc >= 0 && soc <= 100 && <Progress percent={soc} showInfo={false} />}
               </Card>
             </Col>

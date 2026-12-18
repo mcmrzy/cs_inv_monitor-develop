@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"inv-api-server/internal/model"
+	"inv-api-server/internal/otarelease"
 )
 
 // OTAEligibilityError exposes one stable reason across query, creation and dispatch.
@@ -30,9 +31,9 @@ func OTAEligibilityReason(err error) string {
 }
 
 type otaDeviceMetadata struct {
-	Model, IdentityState, ModuleState, BoardCode, BoardUID, ProtectionLevel string
-	IdentityRevision, ModuleRevision                                        int64
-	Frozen                                                                  bool
+	Model, FirmwareEsp, IdentityState, ModuleState, BoardCode, BoardUID, ProtectionLevel string
+	IdentityRevision, ModuleRevision                                                     int64
+	Frozen                                                                               bool
 }
 
 type otaQuerier interface {
@@ -43,7 +44,7 @@ type otaQuerier interface {
 // historical metadata; their absence must not prevent ordinary upgrades.
 func queryOTADeviceMetadata(ctx context.Context, q otaQuerier, sn, target string, lock bool) (otaDeviceMetadata, error) {
 	var v otaDeviceMetadata
-	sql := `SELECT COALESCE(d.model,''),COALESCE(r.identity_state,'unverified'),COALESCE(r.identity_revision,0),COALESCE(r.frozen,FALSE),
+	sql := `SELECT COALESCE(d.model,''),COALESCE(d.firmware_esp,''),COALESCE(r.identity_state,'unverified'),COALESCE(r.identity_revision,0),COALESCE(r.frozen,FALSE),
  COALESCE(m.board_code,''),COALESCE(m.board_uid,''),COALESCE(m.state,''),COALESCE(m.module_revision,0),COALESCE(m.protection_level,'')
  FROM devices d LEFT JOIN device_hardware_registry r ON r.sn=d.sn
  LEFT JOIN device_hardware_modules m ON m.sn=d.sn AND m.target_chip=$2
@@ -51,7 +52,7 @@ func queryOTADeviceMetadata(ctx context.Context, q otaQuerier, sn, target string
 	if lock {
 		sql += ` FOR SHARE OF d`
 	}
-	err := q.QueryRow(ctx, sql, sn, target).Scan(&v.Model, &v.IdentityState, &v.IdentityRevision, &v.Frozen, &v.BoardCode, &v.BoardUID, &v.ModuleState, &v.ModuleRevision, &v.ProtectionLevel)
+	err := q.QueryRow(ctx, sql, sn, target).Scan(&v.Model, &v.FirmwareEsp, &v.IdentityState, &v.IdentityRevision, &v.Frozen, &v.BoardCode, &v.BoardUID, &v.ModuleState, &v.ModuleRevision, &v.ProtectionLevel)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return v, ErrDeviceNotFound
 	}
@@ -71,11 +72,17 @@ func evaluateFirmwareForDevice(v otaDeviceMetadata, f *model.Firmware, sn string
 	if _, ok := otaTargetVersionColumn(f.TargetChip); !ok {
 		return &OTAEligibilityError{"firmware_incompatible"}
 	}
-	if f.Model != v.Model {
+	if !otarelease.MatchesDevice(f.Model, f.TargetChip, f.Version, v.Model) {
 		return &OTAEligibilityError{"firmware_incompatible"}
 	}
 	if f.ReleaseStatus != model.FirmwareReleasePublished || f.Status != 1 {
 		return ErrFirmwareNotPublished
+	}
+	if otarelease.CVTEVersion(f.Version) && !otarelease.CVTECapable(v.FirmwareEsp, f.Version) {
+		return &OTAEligibilityError{"cvte_panel_update_required"}
+	}
+	if !validPanelRelease(f) {
+		return &OTAEligibilityError{"firmware_signature_required"}
 	}
 	if !firmwareEligibleForDevice(f, sn) {
 		return ErrFirmwareOutsideRollout
@@ -111,12 +118,12 @@ func (r *OTARepository) ListTaskCandidates(ctx context.Context, f *model.Firmwar
 	filter, args := OverviewScopeFilter(plan, systemAdmin, "d", 1)
 	next := len(args) + 1
 	targetPlaceholder, modelPlaceholder := fmt.Sprintf("$%d", next), fmt.Sprintf("$%d", next+1)
-	args = append(args, f.TargetChip, f.Model)
-	query := fmt.Sprintf(`SELECT d.sn,COALESCE(d.alias,''),COALESCE(d.model,''),COALESCE(d.%[2]s,''),
+	args = append(args, f.TargetChip, otarelease.DeviceModels(f.Model, f.TargetChip))
+	query := fmt.Sprintf(`SELECT d.sn,COALESCE(d.alias,''),COALESCE(d.model,''),COALESCE(d.%[2]s,''),COALESCE(d.firmware_esp,''),
  COALESCE(r.verified_model,''),COALESCE(r.identity_state,'unverified'),COALESCE(m.board_code,''),COALESCE(m.state,''),COALESCE(m.protection_level,'')
  FROM devices d LEFT JOIN device_hardware_registry r ON r.sn=d.sn
  LEFT JOIN device_hardware_modules m ON m.sn=d.sn AND m.target_chip=%[3]s
- WHERE d.deleted_at IS NULL AND d.model=%[4]s AND %[1]s ORDER BY d.sn LIMIT 2000`, filter, column, targetPlaceholder, modelPlaceholder)
+ WHERE d.deleted_at IS NULL AND d.model=ANY(%[4]s::text[]) AND %[1]s ORDER BY d.sn LIMIT 2000`, filter, column, targetPlaceholder, modelPlaceholder)
 	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -125,10 +132,11 @@ func (r *OTARepository) ListTaskCandidates(ctx context.Context, f *model.Firmwar
 	result := &model.OTATaskCandidateList{TargetChip: f.TargetChip, FirmwareID: f.ID, Items: []model.OTATaskCandidate{}}
 	for rows.Next() {
 		var c model.OTATaskCandidate
-		if err = rows.Scan(&c.SN, &c.Alias, &c.Model, &c.CurrentVersion, &c.VerifiedModel, &c.IdentityState, &c.BoardCode, &c.ModuleState, &c.ProtectionLevel); err != nil {
+		var panelVersion string
+		if err = rows.Scan(&c.SN, &c.Alias, &c.Model, &c.CurrentVersion, &panelVersion, &c.VerifiedModel, &c.IdentityState, &c.BoardCode, &c.ModuleState, &c.ProtectionLevel); err != nil {
 			return nil, err
 		}
-		verdict := otaDeviceMetadata{Model: c.Model}
+		verdict := otaDeviceMetadata{Model: c.Model, FirmwareEsp: panelVersion}
 		if err = evaluateFirmwareForDevice(verdict, f, c.SN); err == nil {
 			c.Eligible = true
 			result.EligibleCount++

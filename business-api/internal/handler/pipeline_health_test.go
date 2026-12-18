@@ -28,10 +28,10 @@ func extractData(t *testing.T, body []byte) map[string]interface{} {
 // PipelineHealthHandlerTestSuite tests for PipelineHealthHandler
 type PipelineHealthHandlerTestSuite struct {
 	suite.Suite
-	rdb               *redis.Client
-	s                   *miniredis.Miniredis
-	handler           *PipelineHealthHandler
-	router            *gin.Engine
+	rdb     *redis.Client
+	s       *miniredis.Miniredis
+	handler *PipelineHealthHandler
+	router  *gin.Engine
 }
 
 // SetupSuite runs before all tests in the suite
@@ -55,6 +55,12 @@ func (suite *PipelineHealthHandlerTestSuite) SetupSuite() {
 	suite.router.GET("/api/v1/system/pipeline-health", suite.handler.GetPipelineHealth)
 	suite.router.GET("/api/v1/system/pipeline-metrics", suite.handler.GetPipelineMetrics)
 	suite.router.GET("/api/v1/system/health/ping-redis", suite.handler.PingRedis)
+}
+
+// Isolate cached samples and Redis fixtures between scenarios.
+func (suite *PipelineHealthHandlerTestSuite) SetupTest() {
+	suite.s.FlushAll()
+	suite.handler.cached = nil
 }
 
 // TearDownSuite runs after all tests in the suite
@@ -190,6 +196,8 @@ func (suite *PipelineHealthHandlerTestSuite) TestPipelineHealth_PipelineMetrics(
 	suite.Equal(http.StatusOK, w.Code)
 	result := extractData(suite.T(), w.Body.Bytes())
 
+	suite.Equal(100.5, result["message_rate"])
+	suite.InDelta(15.4, result["kafka_lag"], 0.0001)
 	// Verify DLQ count
 	dlqPending, ok := result["dlq_pending"].(float64)
 	suite.True(ok)
@@ -243,7 +251,7 @@ func (suite *PipelineHealthHandlerTestSuite) TestPipelineHealthServiceCheck() {
 			}
 
 			result := suite.handler.checkServiceHealth(ctx, "test-service", "test-type", key)
-		
+
 			assert.Equal(suite.T(), tt.expectedStatus, result.Status)
 			assert.Equal(suite.T(), "test-service", result.ServiceName)
 			assert.Equal(suite.T(), "test-type", result.ServiceType)
@@ -268,7 +276,7 @@ func (suite *PipelineHealthHandlerTestSuite) TestPipelineHealthResponseStructure
 	suite.handler.GetPipelineHealth(c)
 
 	suite.Equal(http.StatusOK, w.Code)
-	
+
 	// Extract the wrapped data into PipelineHealthResponse
 	var resp map[string]interface{}
 	suite.NoError(json.Unmarshal(w.Body.Bytes(), &resp))
@@ -334,7 +342,7 @@ func TestPipelineHealth_StandaloneTests(t *testing.T) {
 		defer rdb.Close()
 
 		handler := NewPipelineHealthHandler(rdb, nil)
-		
+
 		count, err := handler.getOnlineDeviceCount(context.Background())
 		assert.NoError(t, err)
 		assert.Equal(t, 0, count)
@@ -349,7 +357,7 @@ func TestPipelineHealth_StandaloneTests(t *testing.T) {
 		defer rdb.Close()
 
 		handler := NewPipelineHealthHandler(rdb, nil)
-		
+
 		// Add messages to different DLQs
 		rdb.LPush(context.Background(), "kafka:dlq:bridge", "msg1", "msg2", "msg3")
 		rdb.LPush(context.Background(), "kafka:dlq:device-server", "msg4")
@@ -368,9 +376,9 @@ func TestPipelineHealth_StandaloneTests(t *testing.T) {
 		defer rdb.Close()
 
 		handler := NewPipelineHealthHandler(rdb, nil)
-		
+
 		lag := handler.getAverageKafkaLag(context.Background())
-		assert.Equal(t, 0.0, lag)
+		assert.Nil(t, lag)
 	})
 
 	t.Run("GetAverageKafkaLag_WithData", func(t *testing.T) {
@@ -382,12 +390,48 @@ func TestPipelineHealth_StandaloneTests(t *testing.T) {
 		defer rdb.Close()
 
 		handler := NewPipelineHealthHandler(rdb, nil)
-		
+
 		rdb.Set(context.Background(), "kafka:lag:bridge-consumer", "10", 0)
 		rdb.Set(context.Background(), "kafka:lag:device-server-consumer", "20", 0)
 		rdb.Set(context.Background(), "kafka:lag:api-consumer", "30", 0)
 
 		lag := handler.getAverageKafkaLag(context.Background())
-		assert.Equal(t, float64(20), lag) // (10+20+30)/3
+		assert.Equal(t, float64(20), *lag) // (10+20+30)/3
 	})
+}
+
+func TestPipelineMissingSamplesAndSharedCounts(t *testing.T) {
+	redisServer := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	defer rdb.Close()
+	h := NewPipelineHealthHandler(rdb, nil)
+	ctx := context.Background()
+	first, err := h.snapshot(ctx)
+	assert.NoError(t, err)
+	assert.Nil(t, first.MessageRate)
+	assert.Nil(t, first.KafkaLag)
+	assert.Nil(t, first.CommandsSuccessRate)
+	rdb.Set(ctx, "device:heartbeat:test", "1", time.Minute)
+	event := h.fetchPipelineHealthData(ctx)
+	assert.Equal(t, 0, event["online_devices"])
+	assert.Equal(t, 0, event["dlq_pending"])
+	rdb.Set(ctx, "pipeline:metrics:snapshot", `{"message_rate":0,"kafka_lag":0}`, time.Minute)
+	sample, err := NewPipelineHealthHandler(rdb, nil).snapshot(ctx)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, sample.OnlineDeviceCount)
+	assert.Equal(t, 0.0, *sample.MessageRate)
+	assert.Equal(t, 0.0, *sample.KafkaLag)
+}
+
+func TestPipelineMissingLagDoesNotReuseOldConsumerKey(t *testing.T) {
+	srv := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: srv.Addr()})
+	defer rdb.Close()
+	ctx := context.Background()
+	rdb.Set(ctx, "kafka:lag:bridge-consumer", "0", 0)
+	raw, _ := json.Marshal(map[string]any{"sample_time": time.Now(), "message_rate": 5})
+	rdb.Set(ctx, "pipeline:metrics:snapshot", raw, time.Minute)
+	rate, lag := NewPipelineHealthHandler(rdb, nil).readSample(ctx)
+	assert.Equal(t, float64(5), *rate)
+	assert.Nil(t, lag)
 }

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 
 	"inv-api-server/internal/middleware"
 	"inv-api-server/internal/model"
+	"inv-api-server/internal/otarelease"
 	"inv-api-server/internal/repository"
 	"inv-api-server/internal/service"
 	"inv-api-server/pkg/response"
@@ -178,6 +180,33 @@ func parseHistoryFilter(c *gin.Context, defaultSN string) (model.UpgradeHistoryF
 	return f, true
 }
 
+func normalizeFirmwareScope(req *model.FirmwarePublishOptions) error {
+	if req.RolloutPercent < 0 || req.RolloutPercent > 100 {
+		return errors.New("灰度比例需在 0-100 之间")
+	}
+	switch req.RolloutType {
+	case "", "all":
+		req.RolloutType = "all"
+		req.RolloutTargets = ""
+	case "device":
+		seen := make(map[string]bool)
+		var targets []string
+		for _, sn := range strings.Fields(strings.NewReplacer(",", " ", "，", " ").Replace(req.RolloutTargets)) {
+			if !seen[sn] {
+				targets = append(targets, sn)
+				seen[sn] = true
+			}
+		}
+		if len(targets) == 0 {
+			return errors.New("按设备发布时必须提供 rollout_targets")
+		}
+		req.RolloutTargets = strings.Join(targets, ",")
+	default:
+		return errors.New("无效的发布范围")
+	}
+	return nil
+}
+
 // PublishFirmware POST /ota/firmware/:id/publish
 // Body 可选：rollout_percent / rollout_type / rollout_targets / rollback_to_firmware_id
 func (h *OTAHandler) PublishFirmware(c *gin.Context) {
@@ -187,26 +216,25 @@ func (h *OTAHandler) PublishFirmware(c *gin.Context) {
 		return
 	}
 	var req model.FirmwarePublishOptions
-	// body 可为空
-	_ = c.ShouldBindJSON(&req)
-	if req.RolloutPercent < 0 || req.RolloutPercent > 100 {
-		req.RolloutPercent = 100
-	}
-	if req.RolloutType != "device" {
-		req.RolloutType = "all"
-		req.RolloutTargets = strings.TrimSpace(req.RolloutTargets)
-	} else {
-		req.RolloutTargets = strings.TrimSpace(req.RolloutTargets)
-		if req.RolloutTargets == "" {
-			response.Error(c, 400, "按设备发布时必须提供 rollout_targets")
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			response.Error(c, 400, "无效的发布参数")
 			return
 		}
+	}
+	if err := normalizeFirmwareScope(&req); err != nil {
+		response.Error(c, 400, err.Error())
+		return
 	}
 	if req.RollbackToFirmwareID != nil && *req.RollbackToFirmwareID <= 0 {
 		req.RollbackToFirmwareID = nil
 	}
 	actorID := middleware.GetUserID(c)
 	if err := h.otaService.PublishFirmware(c.Request.Context(), id, actorID, req); err != nil {
+		if errors.Is(err, otarelease.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+			response.Error(c, http.StatusServiceUnavailable, otarelease.ErrUnavailable.Error())
+			return
+		}
 		respondHardwareError(c, err)
 		return
 	}
@@ -238,13 +266,9 @@ func (h *OTAHandler) UpdateFirmwareRollout(c *gin.Context) {
 		response.Error(c, 400, "invalid request: "+err.Error())
 		return
 	}
-	if req.RolloutPercent < 0 || req.RolloutPercent > 100 {
-		response.Error(c, 400, "灰度比例需在 0-100 之间")
+	if err := normalizeFirmwareScope(&req); err != nil {
+		response.Error(c, 400, err.Error())
 		return
-	}
-	if req.RolloutType != "device" {
-		req.RolloutType = "all"
-		req.RolloutTargets = ""
 	}
 	if req.RollbackToFirmwareID != nil && *req.RollbackToFirmwareID <= 0 {
 		req.RollbackToFirmwareID = nil
@@ -350,6 +374,10 @@ func (h *OTAHandler) RollbackIndependentFirmware(c *gin.Context) {
 	isAdmin := middleware.GetIsSystemAdmin(c)
 	ref, err := h.otaService.RollbackIndependentFirmware(c.Request.Context(), userID, req.DeviceSN, req.FirmwareID, req.IdempotencyKey, req.ForceReason, isAdmin)
 	if err != nil {
+		if errors.Is(err, repository.ErrInvalidRollbackTarget) {
+			response.Error(c, 409, err.Error())
+			return
+		}
 		if errors.Is(err, service.ErrCurrentVersionUnknown) || errors.Is(err, repository.ErrDeviceOffline) {
 			response.Error(c, 409, "当前模块版本未上报，无法回滚")
 			return

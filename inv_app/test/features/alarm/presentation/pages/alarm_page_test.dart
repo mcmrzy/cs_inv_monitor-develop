@@ -19,6 +19,30 @@ void main() {
     alarmBloc = _MockAlarmBloc();
   });
 
+  testWidgets('historical grid event shows W35 while retaining its numeric ID',
+      (tester) async {
+    const loaded = AlarmListLoaded(
+      alarms: [
+        {
+          'id': 5,
+          'device_sn': 'PANEL-3KU',
+          'fault_code': '18953',
+          'fault_message': 'Grid power lost',
+          'alarm_level': 1,
+          'status': 1,
+        },
+      ],
+      total: 1,
+    );
+    final states = StreamController<AlarmState>();
+    addTearDown(states.close);
+    whenListen(alarmBloc, states.stream, initialState: loaded);
+    await pumpApp(tester, const AlarmPage(), alarmBloc: alarmBloc);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('W35'), findsOneWidget);
+    expect(loaded.alarms.single['fault_code'], '18953');
+  });
+
   testWidgets('empty alarm list remains pull-to-refreshable', (tester) async {
     const loaded = AlarmListLoaded(alarms: [], total: 0);
     final states = StreamController<AlarmState>();

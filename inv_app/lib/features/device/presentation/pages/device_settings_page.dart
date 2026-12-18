@@ -1,3 +1,6 @@
+import 'package:inv_app/features/device/presentation/widgets/device_settings_group_card.dart';
+import 'package:inv_app/features/device/presentation/widgets/device_setting_change.dart';
+import 'package:inv_app/features/device/presentation/widgets/device_settings_navigation.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
@@ -5,25 +8,31 @@ import 'package:inv_app/core/theme/app_theme.dart';
 import 'package:inv_app/core/services/service_locator.dart';
 import 'package:inv_app/core/theme/csergy_assets.dart';
 import 'package:inv_app/core/utils/api_response.dart';
+import 'package:inv_app/core/utils/device_command_state.dart';
 import 'package:inv_app/core/widgets/skeleton_widgets.dart';
+import 'package:inv_app/core/widgets/settings_widgets.dart';
+import 'package:inv_app/core/widgets/device_list_view.dart'
+    show DeviceSearchBar;
 import 'package:inv_app/core/widgets/xiaoshuo_state_panel.dart';
 import 'package:inv_app/features/device/domain/entities/config_schema.dart';
 import 'package:inv_app/features/device/domain/services/config_param_apply.dart';
+import 'package:inv_app/features/device/domain/services/device_command_receipt.dart';
 import 'package:inv_app/features/device/presentation/pages/device_settings_advanced_page.dart';
 import 'package:inv_app/features/device/presentation/widgets/config_param_controls.dart';
 import 'package:inv_app/l10n/app_localizations.dart';
 
-/// 远程设置 Tab（设备详情页内嵌，手风琴式）
-///
-/// 单页展示 8 大功能分类：点击分类卡片原地展开参数控件，
-/// 再点收起；修改项全局汇总，底部应用条按 param_key 逐条下发独立命令。
-/// 高级参数仍为独立页（工程师模式，参数多且按 group_code 分组）。
-/// 作为 TabBarView 子页内嵌于设备详情页（无 Scaffold/AppBar），
-/// AutomaticKeepAliveClientMixin 保持切 Tab 不重建（避免重复 query_config）。
+/// 远程设置页签。切换分类与设备页签时保留待应用的修改。
 class RemoteSettingsTab extends StatefulWidget {
   final String sn;
+  final bool? cloudOnline;
+  final bool modelBindingMismatch;
 
-  const RemoteSettingsTab({super.key, required this.sn});
+  const RemoteSettingsTab({
+    super.key,
+    required this.sn,
+    this.cloudOnline,
+    this.modelBindingMismatch = false,
+  });
 
   @override
   State<RemoteSettingsTab> createState() => _RemoteSettingsTabState();
@@ -36,21 +45,30 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
 
   /// 全量 schema（param_key → schema），用于摘要文案与参数渲染
   Map<String, ConfigParamSchema> _schemaMap = {};
+  Map<String, dynamic> _reported = {};
 
-  /// 原始值（设备真实值：reported 优先、desired 兜底）——
-  /// 读取设备配置后输入框与摘要均反映设备最新回报
+  /// 设备最近一次回报的值。旧版入口兼容仅有 desired 的状态。
   Map<String, dynamic> _original = {};
 
   /// 工作值（含未应用修改）
   Map<String, dynamic> _pending = {};
 
-  /// 当前展开的分类 id（手风琴：同时只展开一个，null 表示全部收起）
-  String? _expandedId;
+  final _scrollController = ScrollController();
+  String? _selectedCategoryId;
 
   bool _loading = true;
   bool _failed = false;
   bool _applying = false;
   bool _reading = false;
+  String _search = '';
+  Set<String> _commands = {};
+  // 命令能力可为旧版数值 schema 补充该机型的离散电流档位。
+  Map<String, Set<num>> _currentCommandValues = {};
+  bool get _guarded => widget.cloudOnline != null;
+  bool get _canWrite =>
+      !widget.modelBindingMismatch && (!_guarded || widget.cloudOnline == true);
+  bool get _canRead =>
+      _canWrite && (!_guarded || _commands.contains('query_config'));
   DateTime? _lastReadAt;
 
   /// control-state 拉取成功即视为设备可读（在线徽标）
@@ -59,11 +77,26 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
   /// 设备是否尚未实际回报配置（reported 空且 sync_status 为 unknown）：
   /// 为 true 时 value 不可信，应给出“未上报”提示而非“读取成功/在线”
   bool _configUnreported = false;
+  String? _readNotice;
 
   @override
   void initState() {
     super.initState();
     _fetchData();
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(RemoteSettingsTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.cloudOnline == true && oldWidget.cloudOnline == false) {
+      _fetchData();
+    }
   }
 
   // ==================== 数据加载 ====================
@@ -73,12 +106,22 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
     setState(() {
       _loading = true;
       _failed = false;
+      _readNotice = null;
     });
     final dio = getIt<Dio>();
     try {
       final results = await Future.wait([
-        dio.get('/devices/by-sn/${widget.sn}/config-schema'),
-        dio.get('/devices/by-sn/${widget.sn}/control-state'),
+        dio.get(
+          '/devices/by-sn/${Uri.encodeComponent(widget.sn)}/config-schema',
+          queryParameters: {'include_catalog': true},
+        ),
+        dio.get(
+          '/devices/by-sn/${Uri.encodeComponent(widget.sn)}/control-state',
+        ),
+        if (_guarded)
+          dio.get(
+            '/devices/by-sn/${Uri.encodeComponent(widget.sn)}/control-capabilities',
+          ),
       ]);
       final schemaList = unwrapApiResponse<List<dynamic>>(
         results[0].data,
@@ -97,19 +140,27 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
           if (s.paramKey.isNotEmpty) schemas[s.paramKey] = s;
         }
       }
-      // 基线用 reported 优先：设备真实值优先，未被设备回报的键回退 desired
-      final values = mergeControlStateReportedFirst(state);
+      final capabilities = _guarded
+          ? unwrapApiResponse<List<dynamic>>(
+              results[2].data,
+              validate: (value) => value is List,
+              expected: 'device command capabilities',
+            )
+          : <dynamic>[];
       if (!mounted) return;
       setState(() {
+        _commands = enabledDeviceCommands(capabilities);
+        _currentCommandValues =
+            _readCurrentCommandValues(capabilities, schemas);
         _schemaMap = schemas;
-        _original = Map.from(values);
-        _pending = Map.from(values);
+        _showControlState(state);
         _readable = true;
-        _configUnreported = !controlStateHasReported(state);
         _loading = false;
       });
       // 自动发送 query_config 读取设备实际配置
-      _readDeviceConfig();
+      if (_canRead) {
+        _readDeviceConfig();
+      }
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -120,75 +171,199 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
     }
   }
 
-  /// 仅刷新 control-state（应用成功后调用）。返回最新 control-state，
-  /// 供调用方判断设备是否已实际回报配置；失败返回 null。
-  Future<Map<String, dynamic>?> _refreshState() async {
+  Map<String, Set<num>> _readCurrentCommandValues(
+    List<dynamic> capabilities,
+    Map<String, ConfigParamSchema> schemas,
+  ) {
+    final values = <String, Set<num>>{};
+    for (final capability in capabilities) {
+      if (capability is! Map || capability['is_enabled'] != true) continue;
+      final key = capability['command_code'];
+      if (key is! String || schemas[key]?.isCurrent != true) continue;
+      final spec = capability['parameter_schema'];
+      final args = spec is Map ? spec['args'] : null;
+      if (args is! List) continue;
+      for (final argument in args) {
+        if (argument is! Map || argument['key'] != 'value') continue;
+        final options = argument['enum'];
+        if (options is! List) continue;
+        values[key] = options.whereType<num>().where((n) => n.isFinite).toSet();
+      }
+    }
+    return values;
+  }
+
+  Future<Map<String, dynamic>?> _fetchControlState() async {
     try {
       final dio = getIt<Dio>();
-      final res = await dio.get('/devices/by-sn/${widget.sn}/control-state');
-      final state = unwrapApiResponse<Map<String, dynamic>>(
+      final res = await dio.get(
+        '/devices/by-sn/${Uri.encodeComponent(widget.sn)}/control-state',
+      );
+      return unwrapApiResponse<Map<String, dynamic>>(
         res.data,
         validate: (v) => v is Map<String, dynamic>,
         expected: 'an object',
       );
-      final values = mergeControlStateReportedFirst(state);
-      if (!mounted) return state;
-      setState(() {
-        _original = Map.from(values);
-        _pending = Map.from(values);
-        _configUnreported = !controlStateHasReported(state);
-      });
-      return state;
     } catch (_) {
-      // 刷新失败静默：保留本地已应用状态
+      return null;
+    }
+  }
+
+  void _showControlState(Map<String, dynamic> state) {
+    final reported = state['reported'];
+    _reported = reported is Map ? Map<String, dynamic>.from(reported) : {};
+    final values = _guarded
+        ? _reported
+        : mergeControlStateReportedFirst(state);
+    _original = Map.from(values);
+    _pending = Map.from(values);
+    _configUnreported = !controlStateHasReported(state);
+    if (_guarded) {
+      _lastReadAt = values.isEmpty
+          ? null
+          : DateTime.tryParse(state['reported_at']?.toString() ?? '')?.toLocal();
+    }
+  }
+
+  Future<void> _refreshState({
+    Map<String, dynamic> pendingChanges = const {},
+  }) async {
+    final state = await _fetchControlState();
+    if (!mounted) return;
+    setState(() {
+      if (state != null) _showControlState(state);
+      _pending = {..._original, ...pendingChanges};
+    });
+  }
+
+  Future<Map<String, dynamic>?> _fetchReadReceipt(String taskId) async {
+    try {
+      return await fetchCommandReceipt(getIt<Dio>(), widget.sn, taskId);
+    } catch (_) {
+      // A transient history failure does not prevent a fresh snapshot arriving.
     }
     return null;
   }
 
   /// 发送 query_config 命令读取设备当前配置
   Future<void> _readDeviceConfig() async {
-    if (_reading) return;
-    setState(() => _reading = true);
+    if (_reading || _applying || !_canRead) return;
     final l10n = AppLocalizations.of(context)!;
+    setState(() {
+      _reading = true;
+      _readNotice = null;
+    });
 
     try {
       final dio = getIt<Dio>();
-      final response = await dio.post(
-        '/devices/by-sn/${widget.sn}/control',
-        data: {'command': 'query_config', 'params': {}},
+      DateTime? baselineTime;
+      if (_guarded) {
+        final baselineResponse = await dio.get(
+          '/devices/by-sn/${Uri.encodeComponent(widget.sn)}/control-state',
+        );
+        final baseline = unwrapApiResponse<Map<String, dynamic>>(
+          baselineResponse.data,
+          validate: (value) => value is Map<String, dynamic>,
+          expected: 'device configuration',
+        );
+        baselineTime =
+            DateTime.tryParse(baseline['reported_at']?.toString() ?? '');
+        if (!mounted || !_canRead) return;
+      }
+      final dispatch = await dispatchDeviceCommand(
+        dio, widget.sn, 'query_config', {},
       );
-      unwrapApiResponse<Map<String, dynamic>>(
-        response.data,
-        validate: (value) =>
-            value is Map<String, dynamic> && value['task_id'] is String,
-        expected: 'an object containing task_id',
-      );
+      if (!mounted) return;
+      final taskId = dispatch.taskId;
+      if (dispatch.uncertain) {
+        setState(() {
+          _readNotice = l10n.str('control_tracking_unknown', {'id': taskId});
+        });
+      }
+      final timer = Stopwatch()..start();
 
       // 等待设备响应后刷新状态
-      await Future.delayed(const Duration(seconds: 2));
-      final refreshed = await _refreshState();
+      await Future<void>.delayed(const Duration(seconds: 2));
+      var refreshed = await _fetchControlState();
+      if (!mounted) return;
+      var reported = refreshed != null && controlStateHasReported(refreshed);
+      String? notice;
+      if (_guarded) {
+        Map<String, dynamic>? receipt;
+        var attempts = 0;
+        var stateReachable = refreshed != null;
+        reported = false;
+        while (mounted && _canRead) {
+          final reportTime =
+              DateTime.tryParse(refreshed?['reported_at']?.toString() ?? '');
+          reported = refreshed != null &&
+              refreshed['reported'] is Map &&
+              (refreshed['reported'] as Map).isNotEmpty &&
+              reportTime != null &&
+              (baselineTime == null || reportTime.isAfter(baselineTime));
+          if (reported) break;
+          if (attempts++ % 3 == 0) {
+            receipt = await _fetchReadReceipt(taskId) ?? receipt;
+            if (!mounted) return;
+            if (receipt != null &&
+                const {'failed', 'timeout', 'expired', 'rejected', 'cancelled'}
+                    .contains(deviceCommandStatus(receipt))) {
+              final detail = [receipt['result_message'], receipt['result']]
+                  .whereType<String>()
+                  .map((value) => value.trim())
+                  .firstWhere((value) => value.isNotEmpty, orElse: () => '');
+              notice = detail.isEmpty
+                  ? l10n.str('settings_query_rejected')
+                  : '${l10n.str('settings_query_rejected')} $detail';
+              break;
+            }
+          }
+          if (timer.elapsed >= const Duration(seconds: 30)) break;
+          await Future<void>.delayed(const Duration(seconds: 1));
+          if (!mounted) return;
+          refreshed = await _fetchControlState();
+          stateReachable = stateReachable || refreshed != null;
+        }
+        if (!_canRead) reported = false;
+        if (!reported) {
+          notice ??= !_canRead
+              ? l10n.str('settings_query_interrupted')
+              : !stateReachable
+                  ? l10n.str('settings_query_state_unavailable')
+                  : receipt != null &&
+                          isSuccessfulDeviceCommand(deviceCommandStatus(receipt))
+                      ? l10n.str('settings_query_no_snapshot')
+                      : l10n.str('settings_query_no_receipt');
+          notice = '$notice ${l10n.str('settings_query_task', {'id': taskId})}';
+        }
+      }
 
       if (!mounted) return;
-      final reported = refreshed != null && controlStateHasReported(refreshed);
+      final currentReport = refreshed;
       setState(() {
-        _reading = false;
-        _lastReadAt = DateTime.now();
-        _configUnreported = !reported;
+        if (reported && currentReport != null) {
+          _showControlState(currentReport);
+          if (!_guarded) _lastReadAt = DateTime.now();
+        }
+        _readNotice = notice;
+        if (!_guarded) _configUnreported = !reported;
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            reported
-                ? l10n.str('settings_read_success')
-                : l10n.str('settings_read_no_report'),
-          ),
-          backgroundColor: reported ? AppColors.success : AppColors.warning,
-          duration: const Duration(seconds: 2),
-        ),
-      );
-    } catch (_) {
+    } catch (error) {
       if (!mounted) return;
-      setState(() => _reading = false);
+      final body = error is DioException ? error.response?.data : null;
+      final detail = body is Map
+          ? body['reject_detail'] ?? body['message']
+          : error is ApiBusinessException
+              ? error.message
+              : null;
+      setState(() {
+        final message = l10n.str('settings_read_failed');
+        _readNotice = detail is String && detail.isNotEmpty
+            ? '$message · $detail'
+            : message;
+      });
+    } finally {
+      if (mounted) setState(() => _reading = false);
     }
   }
 
@@ -224,10 +399,15 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
         if (c != null) parts.add(c);
       case 'charge':
         final t = configNumberSummaryText(
-          _schemaMap,
-          _original,
-          'set_max_chg_curr',
-        );
+              _schemaMap,
+              _original,
+              'set_max_chg_curr',
+            ) ??
+            configNumberSummaryText(
+              _schemaMap,
+              _original,
+              'set_max_charge_current',
+            );
         if (t != null) parts.add(t);
       case 'discharge':
         final t = configNumberSummaryText(
@@ -267,19 +447,56 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
         final t = configBoolSummaryText(l10n, _original, 'set_buzzer');
         if (t != null) parts.add(t);
     }
-    return parts.isEmpty ? empty : parts.join(' / ');
+    if (parts.isNotEmpty) return parts.join(' / ');
+    if (!_guarded) return empty;
+    final count = _matchingParams(l10n, category).length;
+    return Localizations.localeOf(context).languageCode == 'zh'
+        ? '$count 项参数'
+        : '$count settings';
   }
 
-  /// 分类内可见参数：按映射顺序取 schema（缺失跳过），按 visibility 过滤
+  ConfigParamSchema? _displaySchema(String key) {
+    final schema = _schemaMap[key];
+    if (schema != null) return schema;
+    final value = _reported[key];
+    if (value is! num && value is! bool && value is! String) return null;
+    return ConfigParamSchema(
+      paramKey: key,
+      groupCode: 'general',
+      controlType: 'number',
+      displayNameKey: 'config.$key',
+    );
+  }
+
+  /// 分类内可见参数包括已登记配置和设备的只读回报。
   List<ConfigParamSchema> _visibleParams(SettingsCategory category) {
     final result = <ConfigParamSchema>[];
     for (final key in category.paramKeys) {
-      final schema = _schemaMap[key];
+      final schema = _displaySchema(key);
       if (schema == null) continue;
-      if (!configParamVisible(schema, _pending)) continue;
+      if (key.startsWith('set_soc_') && modbusLeadBattery(_reported)) continue;
+      if (schema.catalogAccess == null &&
+          !configParamVisible(schema, _guarded ? _reported : _pending)) {
+        continue;
+      }
       result.add(schema);
     }
     return result;
+  }
+
+  List<ConfigParamSchema> _matchingParams(
+    AppLocalizations l10n,
+    SettingsCategory category,
+  ) {
+    final params = _visibleParams(category);
+    if (_search.isEmpty ||
+        l10n.str(category.titleKey).toLowerCase().contains(_search)) {
+      return params;
+    }
+    return params.where((schema) {
+      final text = '${configParamName(l10n, schema)} ${schema.paramKey}';
+      return text.toLowerCase().contains(_search);
+    }).toList();
   }
 
   /// 全局待提交项数量（跨分类汇总）
@@ -293,6 +510,17 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
 
   /// 请求修改：confirmation_mode=='modal' 的参数先弹确认框再纳入
   void _requestChange(ConfigParamSchema schema, dynamic newValue) {
+    if (!_schemaMap.containsKey(schema.paramKey) ||
+        modbusFixedVoltage(schema.paramKey, _reported) ||
+        schema.catalogAccess != null) {
+      return;
+    }
+    if (!_canWrite ||
+        _reading ||
+        _applying ||
+        (_guarded && !_commands.contains(schema.paramKey))) {
+      return;
+    }
     if (schema.needsModalConfirm) {
       _showModalConfirm(schema, newValue);
       return;
@@ -338,47 +566,150 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
   }
 
   /// 应用修改：按 param_key 逐条下发独立命令（与 Web 远程设置一致）
+  String _displayValue(AppLocalizations l10n, String key, Object? value) {
+    if (value == null) return '—';
+    final schema = _schemaMap[key]!;
+    return switch (schema.controlType) {
+      'boolean' => configBoolIsOn(value) ? l10n.paramOn : l10n.paramOff,
+      'enum' => configEnumSummaryText(l10n, _schemaMap, {key: value}, key) ??
+          value.toString(),
+      'number' when value is num => formatConfigNumber(value, schema),
+      _ => value.toString(),
+    };
+  }
+
   Future<void> _applyChanges() async {
+    if (_applying || _reading || !_canWrite) return;
     final l10n = AppLocalizations.of(context)!;
     final paramsToWrite = <String, dynamic>{
       for (final key in _pending.keys)
         if (_pending[key] != _original[key]) key: _pending[key],
     };
     if (paramsToWrite.isEmpty) return;
+    if (_guarded) {
+      final zh = Localizations.localeOf(context).languageCode == 'zh';
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(zh ? '确认远程设置' : 'Confirm remote settings'),
+          content: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(widget.sn),
+                const SizedBox(height: 12),
+                for (final change in paramsToWrite.entries)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: DeviceSettingChange(
+                      label: configParamName(l10n, _schemaMap[change.key]!),
+                      current: _displayValue(
+                        l10n,
+                        change.key,
+                        _original[change.key],
+                      ),
+                      target: _displayValue(l10n, change.key, change.value),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: Text(l10n.cancel),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: Text(l10n.confirm),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true || !_canWrite) return;
+    }
 
     setState(() => _applying = true);
+    final confirmed = <String, String>{};
     try {
       await applyConfigParamWrites(
         dio: getIt<Dio>(),
         sn: widget.sn,
         changes: paramsToWrite,
+        verifyReadback: _guarded,
+        isActive: () => mounted && _canWrite,
+        onDeliveryUnknown: (taskId) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(l10n.str('control_tracking_unknown', {'id': taskId})),
+            ),
+          );
+        },
+        onVerified: (key, taskId) => confirmed[key] = taskId,
       );
       if (!mounted) return;
+      if (!_canWrite || (_guarded && confirmed.length != paramsToWrite.length)) {
+        setState(() => _applying = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(l10n.str('control_result_unknown'))),
+        );
+        return;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(l10n.settingSetSuccess),
+          content: Text(
+            _guarded
+                ? (Localizations.localeOf(context).languageCode == 'zh'
+                    ? '已回读确认'
+                    : 'Verified by device readback')
+                : l10n.settingSetSuccess,
+          ),
           backgroundColor: AppColors.success,
         ),
       );
       setState(() {
-        _original = Map.from(_pending);
+        if (!_guarded) _original = Map.from(_pending);
         _applying = false;
       });
       // 成功后刷新 control-state，同步服务端 desired
       _refreshState();
     } catch (e) {
       if (!mounted) return;
-      final detail = e is ApiBusinessException
+      var detail = e is ApiBusinessException
           ? e.message
           : (e is FormatException ? e.message : null);
+      final unconfirmed = e is ConfigParamWriteFailure &&
+          const {'submitted', 'unconfirmed', 'timeout', 'expired'}.contains(e.outcome);
+      if (e is ConfigParamWriteFailure) {
+        final zh = Localizations.localeOf(context).languageCode == 'zh';
+        final schema = _schemaMap[e.paramKey];
+        final name = schema == null ? e.paramKey : configParamName(l10n, schema);
+        final remaining = Map.of(paramsToWrite)
+          ..removeWhere(
+            (key, _) => confirmed.containsKey(key) || key == e.paramKey,
+          );
+        final progress = zh
+            ? '已确认 ${confirmed.length} 项，${remaining.length} 项未下发'
+            : '${confirmed.length} confirmed, ${remaining.length} not sent';
+        final task = e.taskId == null ? '' : ' (${e.taskId})';
+        final reason = unconfirmed
+            ? l10n.str(deviceCommandStatusLabel(e.outcome!))
+            : e.message;
+        detail = '$progress\n$name$task · $reason';
+        await _refreshState(pendingChanges: remaining);
+        if (!mounted) return;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            detail == null || detail.isEmpty
+            unconfirmed && detail != null
+                ? detail
+                : detail == null || detail.isEmpty
                 ? l10n.settingSetFailed
                 : '${l10n.settingSetFailed}: $detail',
           ),
-          backgroundColor: AppColors.error,
+          backgroundColor: unconfirmed ? AppColors.warning : AppColors.error,
         ),
       );
       setState(() => _applying = false);
@@ -394,12 +725,8 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
 
     return Column(
       children: [
-        // Tab 顶部操作条（原 AppBar actions 下沉）
-        _buildActionBar(l10n),
-        // 主内容
         Expanded(child: _buildBody(l10n)),
-        // 底部应用条（有修改项时）
-        if (_modifiedCount > 0)
+        if (_modifiedCount > 0 && _canWrite && !_reading)
           ConfigApplyBar(
             modifiedCount: _modifiedCount,
             applying: _applying,
@@ -409,82 +736,45 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
     );
   }
 
-  /// Tab 顶部操作条：在线徽标 + 读取设备 + 刷新
-  Widget _buildActionBar(AppLocalizations l10n) {
-    return Padding(
-      padding: EdgeInsets.fromLTRB(16.w, 8.h, 8.w, 4.h),
-      child: Row(
-        children: [
-          if (!_loading) _buildReadableBadge(l10n),
-          const Spacer(),
-          // 读取设备（含 loading 态）
-          OutlinedButton.icon(
-            style: OutlinedButton.styleFrom(
-              minimumSize: Size(0, 34.h),
-              padding: EdgeInsets.symmetric(horizontal: 12.w),
-              textStyle:
-                  TextStyle(fontSize: 12.sp, fontWeight: FontWeight.w600),
-              foregroundColor: AppColors.primary,
-              side:
-                  BorderSide(color: AppColors.primary.withValues(alpha: 0.45)),
-            ),
-            onPressed: _reading ? null : _readDeviceConfig,
-            icon: _reading
-                ? SizedBox(
-                    width: 14.w,
-                    height: 14.w,
-                    child: const CircularProgressIndicator(
-                      strokeWidth: 1.5,
-                      color: AppColors.primary,
-                    ),
-                  )
-                : Icon(Icons.download_rounded, size: 16.sp),
-            label: Text(l10n.str('settings_read_device')),
-          ),
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            iconSize: 20.sp,
-            color: AppColor.textSecondary(context),
-            tooltip: l10n.str('settings_read_device'),
-            onPressed: _loading ? null : _fetchData,
-            icon: const Icon(Icons.refresh_rounded),
-          ),
-        ],
-      ),
+  Widget _buildSettingsHeader(AppLocalizations l10n) {
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final ready =
+        !widget.modelBindingMismatch && (widget.cloudOnline ?? _readable);
+    final status = switch ((widget.modelBindingMismatch, widget.cloudOnline)) {
+      (true, _) => zh ? '型号待核对' : 'Check model',
+      (false, true) => zh ? '云端在线' : 'Cloud online',
+      (false, false) => l10n.str('offline'),
+      _ => _readable
+          ? zh
+              ? '配置已加载'
+              : 'Configuration loaded'
+          : zh
+              ? '连接待确认'
+              : 'Connection unknown',
+    };
+    final readAt = _lastReadAt;
+    return DeviceSettingsHeader(
+      title: l10n.str('remote_settings'),
+      icon: Icons.cloud_outlined,
+      device: widget.sn,
+      status: status,
+      ready: ready,
+      detail: _reading
+          ? _readNotice ?? l10n.str('settings_reading_device')
+          : readAt == null
+              ? null
+              : '${l10n.str("settings_last_read")} · ${_formatTime(readAt)}',
+      readLabel: l10n.str('settings_read_device'),
+      reading: _reading,
+      onRead: _applying || !_canRead ? null : _readDeviceConfig,
+      refreshLabel: l10n.refreshLabel,
+      onRefresh: _reading || _applying ? null : _fetchData,
     );
   }
 
-  /// 在线/离线小徽标
-  Widget _buildReadableBadge(AppLocalizations l10n) {
-    final online = _readable;
-    final color = online ? AppColors.online : AppColors.offline;
-    return Container(
-      margin: EdgeInsets.only(right: 4.w),
-      padding: EdgeInsets.symmetric(horizontal: 8.w, vertical: 4.h),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(12.r),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 6.w,
-            height: 6.w,
-            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-          ),
-          SizedBox(width: 4.w),
-          Text(
-            online ? l10n.str('online') : l10n.str('offline'),
-            style: TextStyle(
-              fontSize: 11.sp,
-              color: color,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ],
-      ),
-    );
+  void _selectCategory(String? id) {
+    if (_scrollController.hasClients) _scrollController.jumpTo(0);
+    setState(() => _selectedCategoryId = id);
   }
 
   Widget _buildBody(AppLocalizations l10n) {
@@ -501,209 +791,137 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
       );
     }
 
-    return Column(
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final searching = _search.isNotEmpty;
+    final availableCategories = settingsCategoriesForParameters(
+      {..._schemaMap.keys, ..._reported.keys},
+      _schemaMap,
+    );
+    final categories = [
+      for (final category in availableCategories)
+        if ((!_guarded && !searching) ||
+            _matchingParams(l10n, category).isNotEmpty)
+          category,
+    ];
+    final selectedId = _selectedCategoryId;
+    final selected = searching || selectedId == null
+        ? null
+        : categories.where((category) => category.id == selectedId).firstOrNull;
+
+    return ListView(
+      controller: _scrollController,
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      padding: EdgeInsets.fromLTRB(16.w, 12.h, 16.w, 24.h),
       children: [
-        // 读取中提示条
-        if (_reading)
-          Container(
-            width: double.infinity,
-            padding: EdgeInsets.symmetric(horizontal: 16.w, vertical: 10.h),
-            color: AppColors.primary.withValues(alpha: 0.08),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 16.w,
-                  height: 16.w,
-                  child: const CircularProgressIndicator(
-                      strokeWidth: 2, color: AppColors.primary,),
-                ),
-                SizedBox(width: 10.w),
-                Text(
-                  l10n.str('settings_reading_device'),
-                  style: TextStyle(
-                      fontSize: 13.sp,
-                      color: AppColors.primary,
-                      fontWeight: FontWeight.w500,),
-                ),
-              ],
-            ),
+        _buildSettingsHeader(l10n),
+        if (widget.modelBindingMismatch) ...[
+          const SizedBox(height: 10),
+          DeviceSettingsNotice(
+            warning: true,
+            text: zh
+                ? '设备上报机型与系统绑定型号不一致，请先核对设备型号绑定。'
+                : 'The reported inverter model differs from the assigned model. Check the device model binding first.',
           ),
-        // 设备未上报配置提示条：值不可信，不要谎称“读取成功/在线”
-        if (_configUnreported && !_reading)
-          Container(
-            width: double.infinity,
-            padding: EdgeInsets.symmetric(horizontal: 16.w, vertical: 10.h),
-            color: AppColors.warning.withValues(alpha: 0.12),
-            child: Row(
-              children: [
-                Icon(Icons.warning_amber_rounded,
-                    size: 16.sp, color: AppColors.warning,),
-                SizedBox(width: 8.w),
-                Expanded(
-                  child: Text(
-                    l10n.str('settings_not_reported_hint'),
-                    style: TextStyle(
-                        fontSize: 12.sp,
-                        color: AppColors.warning,
-                        fontWeight: FontWeight.w500,),
-                  ),
-                ),
-              ],
-            ),
+        ],
+        if (widget.cloudOnline == false) ...[
+          const SizedBox(height: 10),
+          DeviceSettingsNotice(
+            warning: true,
+            text: zh
+                ? '云端离线。设备恢复云端连接后可继续远程设置。'
+                : 'Cloud offline. Remote settings resume when the device reconnects.',
           ),
-        // 主内容
-        Expanded(
-          child: ListView(
-            padding: EdgeInsets.fromLTRB(16.w, 12.h, 16.w, 24.h),
-            children: [
-              // 读取时间提示
-              if (_lastReadAt != null)
-                Padding(
-                  padding: EdgeInsets.only(bottom: 8.h),
-                  child: Text(
-                    '${l10n.str("settings_last_read")}: ${_formatTime(_lastReadAt!)}',
-                    style: TextStyle(
-                        fontSize: 11.sp,
-                        color: AppColor.textSecondary(context),),
-                  ),
+        ],
+        if (!_reading && (_readNotice != null || _configUnreported)) ...[
+          const SizedBox(height: 10),
+          DeviceSettingsNotice(
+            warning: true,
+            text: _readNotice ?? l10n.str('settings_read_no_report'),
+          ),
+        ],
+        if (_schemaMap.isNotEmpty || _reported.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          DeviceSearchBar(
+            padding: EdgeInsets.zero,
+            hintText: zh ? '搜索参数' : 'Search settings',
+            fillColor: AppColor.surfaceContainer(context),
+            onSearchChanged: (value) =>
+                setState(() => _search = value.trim().toLowerCase()),
+          ),
+        ],
+        const SizedBox(height: 16),
+        if (_guarded && _schemaMap.isEmpty && _reported.isEmpty)
+          DeviceSettingsNotice(
+            text: zh
+                ? '当前设备尚未登记可用的远程设置，请核对系统型号绑定。'
+                : 'No remote settings are registered. Check the device model binding.',
+          )
+        else if (searching && categories.isEmpty)
+          DeviceSettingsNotice(
+            text: zh ? '未找到匹配的参数' : 'No matching settings',
+          )
+        else if (searching)
+          _buildCategoryContent(l10n, categories)
+        else if (selected != null && categories.contains(selected)) ...[
+          DeviceSettingsCategoryBack(onPressed: () => _selectCategory(null)),
+          _buildCategoryContent(l10n, [selected]),
+        ] else if (categories.isNotEmpty) ...[
+          DeviceSettingsDirectory(
+            entries: [
+              for (final category in categories)
+                (
+                  title: l10n.str(category.titleKey),
+                  summary: _categorySummary(category),
+                  icon: category.icon,
+                  accent: AppColor.accent(context, category.color),
+                  onTap: () => _selectCategory(category.id),
                 ),
-              // 8 大功能分类：点击原地展开参数控件（手风琴）
-              for (final category in settingsCategories)
-                _buildCategoryCard(l10n, category),
-              SizedBox(height: 6.h),
-              // 高级参数入口（独立页：工程师模式）
-              _buildAdvancedEntry(l10n),
             ],
           ),
-        ),
+          if (!_guarded) ...[
+            const SizedBox(height: 12),
+            _buildAdvancedEntry(l10n),
+          ],
+        ],
       ],
     );
   }
 
-  String _formatTime(DateTime dt) {
-    return '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}:${dt.second.toString().padLeft(2, '0')}';
+  Widget _buildCategoryContent(
+    AppLocalizations l10n,
+    List<SettingsCategory> categories,
+  ) {
+    final cards = [
+      for (final category in categories) _buildCategoryCard(l10n, category),
+    ];
+    return _guarded
+        ? SettingsCard(cards, margin: EdgeInsets.zero)
+        : Column(children: cards);
   }
 
-  /// 分类卡片：彩色图标圆底 + 标题 + 摘要/已修改数 + 展开箭头
-  ///
-  /// 点击切换展开：展开后内嵌该分类的参数控件（visibility 联动）。
-  Widget _buildCategoryCard(AppLocalizations l10n, SettingsCategory category) {
-    final theme = Theme.of(context);
-    final expanded = _expandedId == category.id;
-    final modifiedInCategory =
-        category.paramKeys.where((k) => _isModified(k)).length;
+  String _formatTime(DateTime dt) {
+    final date = dt.toIso8601String().substring(0, 10);
+    final time = dt.toIso8601String().substring(11, 19);
+    return '$date $time';
+  }
 
-    return Card(
-      elevation: 0,
-      margin: EdgeInsets.only(bottom: 10.h),
-      clipBehavior: Clip.antiAlias,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16.r),
-        side: BorderSide(
-          color: expanded
-              ? category.color.withValues(alpha: 0.45)
-              : AppColor.border(context),
-          width: expanded ? 1 : 0.6,
-        ),
-      ),
-      color: AppColor.surfaceContainer(context),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // 仅标题行可点击切换展开，避免展开区内误触收起
-          InkWell(
-            onTap: () {
-              setState(() => _expandedId = expanded ? null : category.id);
-            },
-            child: Padding(
-              padding: EdgeInsets.symmetric(horizontal: 14.w, vertical: 14.h),
-              child: Row(
-                children: [
-                  // 彩色图标圆底
-                  Container(
-                    width: 40.w,
-                    height: 40.w,
-                    decoration: BoxDecoration(
-                      color: category.color.withValues(alpha: 0.12),
-                      shape: BoxShape.circle,
-                    ),
-                    child: Icon(
-                      category.icon,
-                      size: 22.sp,
-                      color: category.color,
-                    ),
-                  ),
-                  SizedBox(width: 12.w),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          l10n.str(category.titleKey),
-                          style: TextStyle(
-                            fontSize: 15.sp,
-                            fontWeight: FontWeight.w600,
-                            color: theme.colorScheme.onSurface,
-                          ),
-                        ),
-                        SizedBox(height: 3.h),
-                        Text(
-                          _categorySummary(category),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12.sp,
-                            color: AppColor.textSecondary(context),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (modifiedInCategory > 0) ...[
-                    Container(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: 6.w,
-                        vertical: 2.h,
-                      ),
-                      decoration: BoxDecoration(
-                        color: AppColors.primary.withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(4.r),
-                      ),
-                      child: Text(
-                        l10n.paramModifiedCount('$modifiedInCategory'),
-                        style: TextStyle(
-                          fontSize: 10.sp,
-                          color: AppColors.primary,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                    SizedBox(width: 6.w),
-                  ],
-                  AnimatedRotation(
-                    turns: expanded ? 0.25 : 0,
-                    duration: const Duration(milliseconds: 200),
-                    child: Icon(
-                      Icons.chevron_right_rounded,
-                      size: 22.sp,
-                      color: AppColor.textHint(context),
-                    ),
-                  ),
-                ],
-              ),
+  Widget _buildCategoryCard(AppLocalizations l10n, SettingsCategory category) {
+    final modified = category.paramKeys.where(_isModified).length;
+    return DeviceSettingsGroupCard(
+      compact: _guarded,
+      title: l10n.str(category.titleKey),
+      summary: _categorySummary(category),
+      icon: category.icon,
+      accent: AppColor.accent(context, category.color),
+      expanded: true,
+      onToggle: null,
+      content: _buildExpandedParams(l10n, category),
+      badge: modified == 0
+          ? null
+          : Text(
+              l10n.paramModifiedCount('$modified'),
+              style: TextStyle(color: AppColors.primary, fontSize: 11.sp),
             ),
-          ),
-          // 展开区：分类描述 + 参数控件（AnimatedSize 平滑伸缩）
-          AnimatedSize(
-            duration: const Duration(milliseconds: 200),
-            curve: Curves.easeOutCubic,
-            alignment: Alignment.topCenter,
-            child: expanded
-                ? _buildExpandedParams(l10n, category)
-                : const SizedBox(width: double.infinity),
-          ),
-        ],
-      ),
     );
   }
 
@@ -712,7 +930,7 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
     AppLocalizations l10n,
     SettingsCategory category,
   ) {
-    final params = _visibleParams(category);
+    final params = _matchingParams(l10n, category);
     return Padding(
       padding: EdgeInsets.fromLTRB(14.w, 0, 14.w, 14.h),
       child: Column(
@@ -740,91 +958,75 @@ class _RemoteSettingsTabState extends State<RemoteSettingsTab>
               ),
             )
           else
-            for (final schema in params)
-              ConfigParamControl(
-                schema: schema,
-                value: _pending[schema.paramKey],
-                modified: _isModified(schema.paramKey),
-                onRequestChange: (v) => _requestChange(schema, v),
-              ),
+            for (final schema in params) ...[
+              if (schema != params.first)
+                Divider(height: 1, color: AppColor.divider(context)),
+              if (!_schemaMap.containsKey(schema.paramKey) ||
+                  modbusFixedVoltage(schema.paramKey, _reported) ||
+                  schema.catalogAccess != null)
+                SettingsValueRow(
+                  icon: Icons.lock_outline_rounded,
+                  accent: AppColor.textSecondary(context),
+                  title: configParamName(l10n, schema),
+                  subtitle: l10n.str(
+                    modbusFixedVoltage(schema.paramKey, _reported)
+                        ? 'settings_fixed_lead'
+                        : schema.catalogAccess == null
+                        ? 'settings_reported_only'
+                        : 'settings_catalog_${schema.catalogAccess}',
+                  ),
+                  trailing: Text(_catalogValue(l10n, schema)),
+                )
+              else
+                ConfigParamControl(
+                  compact: _guarded,
+                  embedded: true,
+                  currentCommandValues: _currentCommandValues[schema.paramKey],
+                  schema: schema,
+                  value: _pending[schema.paramKey],
+                  modified: _isModified(schema.paramKey),
+                  disabled: _applying ||
+                      _reading ||
+                      !_canWrite ||
+                      (_guarded && !_commands.contains(schema.paramKey)),
+                  onRequestChange: (v) => _requestChange(schema, v),
+                ),
+            ],
         ],
       ),
     );
   }
 
-  /// 高级参数入口：描边样式（工程师模式，独立页）
+  String _catalogValue(AppLocalizations l10n, ConfigParamSchema schema) {
+    final value = _reported[schema.paramKey];
+    if (value == null) {
+      return schema.catalogAccess == 'panel_action'
+          ? ''
+          : l10n.str('settings_catalog_missing');
+    }
+    if (schema.controlType == 'boolean' || value is bool) {
+      return l10n.str(
+        value == true || value == 1 ? 'settings_catalog_on' : 'settings_catalog_off',
+      );
+    }
+    if (schema.controlType == 'enum') {
+      return configEnumSummaryText(l10n, _schemaMap, _reported, schema.paramKey) ?? '$value';
+    }
+    return value is num ? formatConfigNumber(value, schema) : '$value';
+  }
+
   Widget _buildAdvancedEntry(AppLocalizations l10n) {
-    final theme = Theme.of(context);
-    // 主题自适应的深色调：亮色用石墨灰、暗色用浅灰，避免硬编码色在暗色模式下失配
-    final accent = theme.brightness == Brightness.dark
-        ? theme.colorScheme.onSurfaceVariant
-        : const Color(0xFF374151);
-    return Card(
-      elevation: 0,
-      margin: EdgeInsets.only(bottom: 10.h),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16.r),
-        side: BorderSide(
-          color: AppColor.outline(context).withValues(alpha: 0.6),
-          width: 1,
+    return SettingsCard(
+      [
+        SettingsValueRow(
+          icon: Icons.construction_outlined,
+          accent: AppColor.textSecondary(context),
+          title: l10n.str('settings_cat_advanced'),
+          subtitle: l10n.str('settings_cat_advanced_desc'),
+          onTap: _openAdvanced,
         ),
-      ),
-      color: AppColor.surfaceContainer(context).withValues(alpha: 0.6),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(16.r),
-        onTap: _openAdvanced,
-        child: Padding(
-          padding: EdgeInsets.symmetric(horizontal: 14.w, vertical: 14.h),
-          child: Row(
-            children: [
-              Container(
-                width: 40.w,
-                height: 40.w,
-                decoration: BoxDecoration(
-                  color: accent.withValues(alpha: 0.08),
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(
-                  Icons.construction_rounded,
-                  size: 22.sp,
-                  color: accent,
-                ),
-              ),
-              SizedBox(width: 12.w),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      l10n.str('settings_cat_advanced'),
-                      style: TextStyle(
-                        fontSize: 15.sp,
-                        fontWeight: FontWeight.w600,
-                        color: accent,
-                      ),
-                    ),
-                    SizedBox(height: 3.h),
-                    Text(
-                      l10n.str('settings_cat_advanced_desc'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12.sp,
-                        color: AppColor.textSecondary(context),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 22.sp,
-                color: AppColor.textHint(context),
-              ),
-            ],
-          ),
-        ),
-      ),
+      ],
+      margin: EdgeInsets.zero,
     );
   }
 

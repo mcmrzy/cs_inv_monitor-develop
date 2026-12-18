@@ -6,8 +6,11 @@ import 'package:open_filex/open_filex.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
 
 import '../config/app_config.dart';
+import 'android_app_update.dart';
 
 /// 当下载URL返回的是网页而非直接安装包时抛出此异常
 class WebPageUrlException implements Exception {
@@ -32,11 +35,70 @@ class ChecksumMismatchException implements Exception {
   final String actual;
   ChecksumMismatchException(this.expected, this.actual);
   @override
-  String toString() => 'ChecksumMismatchException: expected $expected, got $actual';
+  String toString() =>
+      'ChecksumMismatchException: expected $expected, got $actual';
+}
+
+class AppUpdateDelta {
+  final int baseVersion;
+  final String baseHash;
+  final String downloadUrl;
+  final String hash;
+  final int size;
+
+  const AppUpdateDelta._(
+    this.baseVersion,
+    this.baseHash,
+    this.downloadUrl,
+    this.hash,
+    this.size,
+  );
+
+  static AppUpdateDelta? parse(
+    Object? raw,
+    int currentVersion,
+    String targetHash,
+    int targetSize,
+  ) {
+    if (raw is! Map) return null;
+    final base = raw['base_sha256'];
+    final patch = raw['file_sha256'];
+    final target = raw['target_sha256'];
+    final url = raw['download_url'];
+    final size = raw['file_size'];
+    if (currentVersion <= 0 ||
+        raw['base_version_code'] != currentVersion ||
+        size is! int ||
+        size <= 0 ||
+        size >= targetSize ||
+        targetSize > (64 << 20) ||
+        url is! String ||
+        Uri.tryParse(url)?.scheme != 'https' ||
+        base is! String ||
+        patch is! String ||
+        target is! String ||
+        target.toLowerCase() != targetHash.toLowerCase()) {
+      return null;
+    }
+    final digest = RegExp(r'^[a-fA-F0-9]{64}$');
+    if (!digest.hasMatch(base) ||
+        !digest.hasMatch(patch) ||
+        !digest.hasMatch(target)) {
+      return null;
+    }
+    return AppUpdateDelta._(
+      currentVersion,
+      base.toLowerCase(),
+      url,
+      patch.toLowerCase(),
+      size,
+    );
+  }
 }
 
 class AppUpdateInfo {
   final bool hasUpdate;
+  final bool checkFailed;
   final String latestVersionName;
   final int latestVersionCode;
   final String downloadUrl;
@@ -46,9 +108,12 @@ class AppUpdateInfo {
   final String changelog;
   final bool isForce;
   final bool shouldForceUpdate;
+  final bool backgroundEligible;
+  final AppUpdateDelta? delta;
 
   AppUpdateInfo({
     required this.hasUpdate,
+    this.checkFailed = false,
     this.latestVersionName = '',
     this.latestVersionCode = 0,
     this.downloadUrl = '',
@@ -58,6 +123,8 @@ class AppUpdateInfo {
     this.changelog = '',
     this.isForce = false,
     this.shouldForceUpdate = false,
+    this.backgroundEligible = false,
+    this.delta,
   });
 }
 
@@ -99,39 +166,97 @@ class AppUpdateService {
     return AppConfig.version;
   }
 
+  // An anonymous per-installation bucket. Never use a hardware identifier.
+  static Future<String?>? _installation;
+  static Future<String?> _readInstallation() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      const key = 'app_update_installation_id';
+      final saved = prefs.getString(key);
+      if (saved != null && Uuid.isValidUUID(fromString: saved)) return saved;
+      final id = const Uuid().v4();
+      return await prefs.setString(key, id) ? id : null;
+    } catch (_) {
+      // Without local persistence request only the stable release.
+      return null;
+    }
+  }
+
   /// 检查App是否有新版本
   /// [currentVersionCode] 当前App的版本号（整数），传 [resolveCurrentVersionCode] 的返回值
   Future<AppUpdateInfo> checkUpdate(int currentVersionCode) async {
     final platform = Platform.isIOS ? 'ios' : 'android';
     try {
+      final id = await (_installation ??= _readInstallation());
       final response = await _dio.get(
         '/ota/app/check',
         queryParameters: {
           'platform': platform,
           'version_code': currentVersionCode,
+          if (id != null) 'installation_id': id,
+          if (Platform.isAndroid) 'delta_format': 'csad1',
         },
       );
 
       final data = response.data;
       if (data is Map<String, dynamic> && data['code'] == 0) {
         final d = data['data'] as Map<String, dynamic>? ?? {};
+        if (d['has_update'] is! bool) {
+          throw const FormatException('Missing update result');
+        }
+        final hash = d['file_sha256'] as String? ?? '';
+        final size = d['file_size'] as int? ?? 0;
         return AppUpdateInfo(
           hasUpdate: d['has_update'] == true,
           latestVersionName: d['latest_version_name'] ?? '',
           latestVersionCode: d['latest_version_code'] ?? 0,
           downloadUrl: d['download_url'] ?? '',
-          fileSize: d['file_size'] ?? 0,
+          fileSize: size,
           fileMd5: d['file_md5'] ?? '',
-          fileSha256: d['file_sha256'] ?? '',
+          fileSha256: hash,
           changelog: d['changelog'] ?? '',
           isForce: d['is_force'] == true,
           shouldForceUpdate: d['should_force_update'] == true,
+          backgroundEligible: d['background_eligible'] == true,
+          delta:
+              AppUpdateDelta.parse(d['delta'], currentVersionCode, hash, size),
         );
       }
-      return AppUpdateInfo(hasUpdate: false);
+      return AppUpdateInfo(hasUpdate: false, checkFailed: true);
     } catch (e) {
       debugPrint('AppUpdateService.checkUpdate error: $e');
-      return AppUpdateInfo(hasUpdate: false);
+      return AppUpdateInfo(hasUpdate: false, checkFailed: true);
+    }
+  }
+
+  Future<String?> preparedAPK(AppUpdateInfo info) async {
+    if (!Platform.isAndroid ||
+        !info.backgroundEligible ||
+        info.fileSha256.isEmpty) {
+      return null;
+    }
+    try {
+      return await AndroidAppUpdate.preparedPath(
+        info.latestVersionCode,
+        info.fileSha256,
+        info.fileSize,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> trySilentInstall(String filePath, AppUpdateInfo info) async {
+    if (!Platform.isAndroid || info.fileSha256.isEmpty) return false;
+    try {
+      final result = await AndroidAppUpdate.tryInstall(
+        filePath,
+        info.latestVersionCode,
+        info.fileSha256,
+      );
+      return result == 'installed';
+    } catch (_) {
+      return false;
     }
   }
 
@@ -160,19 +285,28 @@ class AppUpdateService {
     String expectedSha256 = '',
     String expectedMd5 = '',
     int expectedSize = 0,
+    AppUpdateInfo? release,
     void Function(double progress, int receivedBytes)? onProgress,
     CancelToken? cancelToken,
   }) async {
     // 安全约束：仅允许 https（调试模式豁免本机/局域网地址），且域名需受信
     _assertSecureDownloadUrl(url);
 
+    final prepared = release == null ? null : await preparedAPK(release);
+    if (prepared != null) {
+      if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
+      onProgress?.call(1, expectedSize);
+      await _installAPK(prepared, release);
+      return;
+    }
     final dir = await getTemporaryDirectory();
     final filePath = '${dir.path}/$fileName';
 
     // CDN 往往对单连接限速（实测 4 并发吞吐可达单连接的数倍到数十倍）：
     // 已知文件大小且足够大时用 Range 分片并发下载，任何异常都回退到单流。
-    var downloaded = false;
-    if (expectedSize >= _chunkThresholdBytes) {
+    var downloaded = release != null &&
+        await _downloadDelta(release, filePath, cancelToken, onProgress);
+    if (!downloaded && expectedSize >= _chunkThresholdBytes) {
       downloaded = await _downloadInChunks(
         url,
         filePath,
@@ -204,7 +338,10 @@ class AppUpdateService {
           if (onProgress == null) return;
           // 分块传输（无 Content-Length）时退回服务端下发的文件大小
           final effectiveTotal = total > 0 ? total : expectedSize;
-          onProgress(effectiveTotal > 0 ? received / effectiveTotal : -1, received);
+          onProgress(
+            effectiveTotal > 0 ? received / effectiveTotal : -1,
+            received,
+          );
         },
       );
 
@@ -226,10 +363,85 @@ class AppUpdateService {
       expectedMd5: expectedMd5,
     );
 
-    // 打开APK安装
+    if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
+    await _installAPK(filePath, release);
+  }
+
+  Future<void> _installAPK(String filePath, AppUpdateInfo? release) async {
+    if (release != null && await trySilentInstall(filePath, release)) return;
     final result = await OpenFilex.open(filePath);
     if (result.type != ResultType.done) {
       throw Exception('Cannot open installer: ${result.message}');
+    }
+  }
+
+  Future<bool> _downloadDelta(
+    AppUpdateInfo release,
+    String filePath,
+    CancelToken? token,
+    void Function(double, int)? onProgress,
+  ) async {
+    final delta = release.delta;
+    if (!Platform.isAndroid || delta == null) return false;
+    final work = await (await getTemporaryDirectory()).createTemp('app-delta-');
+    final patch = File('${work.path}/patch.csad');
+    final target = File('${work.path}/target.apk');
+    try {
+      _assertSecureDownloadUrl(delta.downloadUrl);
+      if (!await AndroidAppUpdate.matchesBase(
+        delta.baseVersion,
+        delta.baseHash,
+      )) {
+        return false;
+      }
+      final response = await Dio(
+        BaseOptions(
+          connectTimeout: const Duration(seconds: 15),
+          receiveTimeout: const Duration(seconds: 30),
+        ),
+      ).get<ResponseBody>(
+        delta.downloadUrl,
+        cancelToken: token,
+        options:
+            Options(responseType: ResponseType.stream, followRedirects: false),
+      );
+      final sink = patch.openWrite();
+      var bytes = 0;
+      try {
+        await for (final block in response.data!.stream) {
+          bytes += block.length;
+          if (bytes > delta.size) {
+            throw const FormatException('APK patch exceeds its reported size');
+          }
+          sink.add(block);
+          onProgress?.call(bytes / delta.size, bytes);
+        }
+      } finally {
+        await sink.close();
+      }
+      await AndroidAppUpdate.applyDelta(
+        patchPath: patch.path,
+        targetPath: target.path,
+        baseHash: delta.baseHash,
+        patchHash: delta.hash,
+        patchSize: delta.size,
+        targetSize: release.fileSize,
+      );
+      await _verifyPackageHash(
+        target.path,
+        expectedSha256: release.fileSha256,
+        expectedMd5: '',
+      );
+      if (token?.isCancelled == true) throw token!.cancelError!;
+      await target.rename(filePath);
+      return true;
+    } catch (error) {
+      if (token?.isCancelled == true) throw token!.cancelError!;
+      debugPrint('APK patch unavailable, downloading full package: $error');
+      onProgress?.call(0, 0);
+      return false;
+    } finally {
+      await work.delete(recursive: true);
     }
   }
 
@@ -242,7 +454,8 @@ class AppUpdateService {
     for (var i = 0; i < count; i++) {
       final start = i * chunkSize;
       if (start >= total) break;
-      final end = start + chunkSize - 1 >= total ? total - 1 : start + chunkSize - 1;
+      final end =
+          start + chunkSize - 1 >= total ? total - 1 : start + chunkSize - 1;
       ranges.add((start, end));
     }
     return ranges;

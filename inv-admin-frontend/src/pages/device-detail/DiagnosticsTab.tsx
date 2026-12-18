@@ -1,6 +1,6 @@
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import {
-  Card, Table, Tag, Spin, Empty, Typography, Tooltip, Button, Space, Alert, Popconfirm, App,
+  Card, Table, Tag, Spin, Empty, Typography, Tooltip, Button, Space, Alert, Popconfirm,
   Row, Col,
 } from 'antd'
 import { ExperimentOutlined, WarningOutlined } from '@ant-design/icons'
@@ -8,10 +8,15 @@ import type { ColumnsType } from 'antd/es/table'
 import { deviceApi } from '@/services/deviceApi'
 import { queryKeys } from '@/utils/queryKeys'
 import { formatInTimezone } from '@/utils/timezone'
+import { canUseCapability, type ControlCapability } from '../remote-settings/controlContract'
+import useAuthStore from '@/stores/authStore'
 import useTimezoneStore from '@/stores/timezoneStore'
 import useTranslation from '@/hooks/useTranslation'
 import QueryErrorAlert from '@/components/QueryErrorAlert'
-import { toRtEnvelope } from './energyUtils'
+import { controlRealtime, toRtEnvelope } from './energyUtils'
+import ServiceHistory from './ServiceHistory'
+import { useServiceCommand } from '../devices/useServiceCommand'
+import { commandStage, STAGE_MAP } from '../remote-settings/types'
 const { Text, Title: AntTitle } = Typography
 
 interface DiagnosticsTabProps {
@@ -22,10 +27,15 @@ interface DiagnosticsTabProps {
  *  command_name/command_label、created_at、result_message/result；旧字段名保留兼容。 */
 interface CommandRecord {
   id: string | number
+  task_id?: string
   command_name?: string
   command_label?: string
   command_code?: string
   status: string
+  data?: { stage?: string }
+  response_data?: { stage?: string }
+  stage?: string
+  success?: boolean
   created_at?: string
   sent_at?: string
   completed_at?: string | null
@@ -50,64 +60,61 @@ const commandResponse = (r: CommandRecord): string =>
 
 const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({ sn }) => {
   const { t } = useTranslation()
-  const { message } = App.useApp()
+  const { busy, run } = useServiceCommand()
+  const apiSn = encodeURIComponent(sn)
   const { timezone } = useTimezoneStore()
-  const queryClient = useQueryClient()
 
   const { data: controlState, isLoading: stateLoading, error: stateError, refetch: refetchState } = useQuery({
     queryKey: queryKeys.devices.controlState(sn),
-    queryFn: () => deviceApi.getControlState(sn).then((r) => r.data?.data ?? null),
+    queryFn: () => deviceApi.getControlState(apiSn).then((r) => r.data?.data ?? null),
   })
 
   // 设备在线判定以实时心跳为准：sync_status='unknown' 只表示该设备尚未有过控制态记录
   // （无 device_control_state 行），不代表离线，不能作为禁用自检/复位的依据。
-  const { data: envelope } = useQuery({
+  const { data: envelope, error: realtimeError } = useQuery({
     queryKey: queryKeys.devices.realtime(sn),
-    queryFn: () => deviceApi.getRealtime(sn).then((r) => toRtEnvelope(r.data?.data ?? r.data)),
+    queryFn: () => deviceApi.getRealtime(apiSn).then((r) => toRtEnvelope(r.data?.data ?? r.data)),
     refetchInterval: 10_000,
   })
 
   const { data: commandsRes, isLoading: cmdLoading, error: commandsError, refetch: refetchCommands } = useQuery({
+    refetchInterval: 15_000,
     queryKey: queryKeys.devices.commands(sn, { page: 1, page_size: 20 }),
-    queryFn: () => deviceApi.getCommands(sn, { page: 1, page_size: 20 }).then((r) => r.data?.data ?? r.data),
+    queryFn: () => deviceApi.getCommands(apiSn, { page: 1, page_size: 20 }).then((r) => r.data?.data ?? r.data),
   })
 
   const commandRecords: CommandRecord[] = (commandsRes as any)?.items ?? (Array.isArray(commandsRes) ? commandsRes : [])
-  const isOnline = envelope?.online === true
-    || controlState?.sync_status === 'in_sync' || controlState?.sync_status === 'pending'
-
-  const selfTestMutation = useMutation({
-    mutationFn: () => deviceApi.sendCommand(sn, { command: 'self_test', params: {} }),
-    onSuccess: () => {
-      message.success(t('deviceDetail.diagnostics.sendSuccess'))
-      queryClient.invalidateQueries({ queryKey: queryKeys.devices.commands(sn) })
-    },
-    onError: () => { message.error(t('deviceDetail.diagnostics.sendFailed')) },
+  const isOnline = !realtimeError && !!controlRealtime(envelope)
+  const hasPermission = useAuthStore((s) => s.hasPermission)
+  const capabilities = useQuery({
+    queryKey: queryKeys.devices.controlCapabilities(sn),
+    queryFn: async () => (await deviceApi.getControlCapabilities(encodeURIComponent(sn))).data.data as ControlCapability[],
+    refetchInterval: 30_000,
   })
-
-  const faultResetMutation = useMutation({
-    mutationFn: () => deviceApi.sendCommand(sn, { command: 'fault_reset', params: {} }),
-    onSuccess: () => {
-      message.success(t('deviceDetail.diagnostics.sendSuccess'))
-      queryClient.invalidateQueries({ queryKey: queryKeys.devices.commands(sn) })
-    },
-    onError: () => { message.error(t('deviceDetail.diagnostics.sendFailed')) },
-  })
+  const reason = (command: string) => {
+    if (!isOnline) return t('dev.diag.noLive')
+    const cap = capabilities.data?.find((item) => item.command_code === command)
+    if (!capabilities.error && canUseCapability(cap, hasPermission)) return ''
+    return t('dev.disabled.' + (cap?.disabled_reason || 'unknown'))
+  }
+  const selfTestDisabled = reason('self_test')
+  const resetDisabled = reason('fault_reset')
 
   const cmdColumns: ColumnsType<CommandRecord> = [
     {
       title: t('deviceDetail.diagnostics.commandCode'), key: 'command', width: 180,
-      render: (_, r) => <Text code>{commandName(r)}</Text>,
+      render: (_, r) => (
+        <Space direction="vertical" size={2}>
+          <Text code>{commandName(r)}</Text>
+          {r.task_id && <Text type="secondary" copyable style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{r.task_id}</Text>}
+        </Space>
+      ),
     },
     {
       title: t('deviceDetail.diagnostics.status'), dataIndex: 'status', key: 'status', width: 110,
-      render: (s: string) => {
-        const colorMap: Record<string, string> = {
-          pending: 'default', sent: 'processing', success: 'green', failed: 'red', timeout: 'orange',
-        }
-        const key = `deviceDetail.diagnostics.status.${s}`
-        const translated = t(key)
-        return <Tag color={colorMap[s] ?? 'default'}>{translated !== key ? translated : s}</Tag>
+      render: (_, record) => {
+        const stage = commandStage(record)
+        return <Tag color={STAGE_MAP[stage].color}>{t('dev.result.' + stage)}</Tag>
       },
     },
     {
@@ -137,6 +144,9 @@ const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({ sn }) => {
           style={{ marginBottom: 16 }}
         />
       )}
+      {capabilities.error && <QueryErrorAlert error={capabilities.error} onRetry={() => void capabilities.refetch()} />}
+      <ServiceHistory sn={sn} live={realtimeError ? undefined : envelope} />
+      {!isOnline && <Alert type="warning" showIcon message={t('dev.diag.noLive')} style={{ marginBottom: 12 }} />}
       {/* Action Cards */}
       <Row gutter={16} style={{ marginBottom: 16 }}>
         <Col span={12}>
@@ -152,13 +162,13 @@ const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({ sn }) => {
             style={{ borderRadius: 12 }}
           >
             <Alert message={t('deviceDetail.diagnostics.selfTestHint')} type="info" showIcon style={{ marginBottom: 12 }} />
-            <Tooltip title={!isOnline ? t('deviceDetail.diagnostics.selfTestHint') : ''} placement="top">
+            <Tooltip title={selfTestDisabled} placement="top">
               <Button
                 type="primary"
                 icon={<ExperimentOutlined />}
-                loading={selfTestMutation.isPending}
-                disabled={!isOnline}
-                onClick={() => selfTestMutation.mutate()}
+                loading={busy[sn] === 'self_test'}
+                disabled={!!selfTestDisabled || !!busy[sn]}
+                onClick={() => void run(sn, 'self_test')}
               >
                 {t('deviceDetail.diagnostics.runSelfTest')}
               </Button>
@@ -181,15 +191,15 @@ const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({ sn }) => {
             <Popconfirm
               title={t('deviceDetail.diagnostics.runFaultReset')}
               description={t('deviceDetail.diagnostics.faultResetHint')}
-              onConfirm={() => faultResetMutation.mutate()}
-              disabled={!isOnline}
+              onConfirm={() => { if (!resetDisabled) void run(sn, 'fault_reset') }}
+              disabled={!!resetDisabled || !!busy[sn]}
             >
-              <Tooltip title={!isOnline ? t('deviceDetail.diagnostics.faultResetHint') : ''} placement="top">
+              <Tooltip title={resetDisabled} placement="top">
                 <Button
                   danger
                   icon={<WarningOutlined />}
-                  loading={faultResetMutation.isPending}
-                  disabled={!isOnline}
+                  loading={busy[sn] === 'fault_reset'}
+                  disabled={!!resetDisabled || !!busy[sn]}
                 >
                   {t('deviceDetail.diagnostics.runFaultReset')}
                 </Button>

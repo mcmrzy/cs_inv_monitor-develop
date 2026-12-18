@@ -11,7 +11,7 @@ export interface BridgeHealth {
 
 export interface DeviceServerHealth {
   status: ServiceStatus;
-  kafka_lag: number;
+  kafka_lag: number | null;
   redis: 'connected' | 'disconnected';
   last_heartbeat: string;
 }
@@ -41,12 +41,13 @@ export interface PipelineHealthResponse {
 }
 
 export interface PipelineMetricsResponse {
-  message_rate: number;
-  kafka_lag: number;
+  message_rate: number | null;
+  kafka_lag: number | null;
   commands_sent: number;
   commands_acked: number;
   commands_expired: number;
-  commands_success_rate: number;
+  commands_success_rate: number | null;
+  commands_applied_rate?: number | null;
 }
 
 export interface DLQItem {
@@ -71,6 +72,8 @@ export interface PipelineHealthSSEEvent {
   overall_status: ServiceStatus;
   online_devices: number;
   total_devices: number;
-  message_rate: number;
+  message_rate: number | null;
+  timestamp?: string;
+  kafka_lag?: number | null;
   dlq_pending: number;
 }

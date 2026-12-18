@@ -1,9 +1,22 @@
+export function cvteProfile(model?: string, chip?: string) {
+  if (chip !== 'dsp') return
+  switch (model) {
+    case 'PWR2KH12H1':
+    case '2KU': return 'cvte2'
+    case '3KU': return 'cvte3'
+    case '6KU': return 'cvte6p'
+    case '12KU': return 'cvte12'
+  }
+}
+
 export interface FirmwareUploadInput {
   file: File
   model: string
   targetChip: string
   hardwareVersions?: string[]
   boardCodes?: string[]
+  cvteMain?: string
+  cvteSub?: string
   changelog?: string
 }
 
@@ -17,6 +30,11 @@ export function buildFirmwareUploadFormData(input: FirmwareUploadInput): FormDat
   formData.append('file', input.file)
   formData.append('model', input.model)
   formData.append('target_chip', input.targetChip)
+  const profile = cvteProfile(input.model, input.targetChip)
+  if (profile && input.cvteMain && (profile !== 'cvte6p' || input.cvteSub)) {
+    const app = profile === 'cvte6p' ? input.cvteMain + '-' + input.cvteSub : input.cvteMain
+    formData.append('version', app + '-' + profile)
+  }
   if (hardwareVersions.length) formData.append('hardware_versions', JSON.stringify(hardwareVersions))
   if (boardCodes.length) formData.append('board_codes', JSON.stringify(boardCodes))
   formData.append('changelog', input.changelog || '')

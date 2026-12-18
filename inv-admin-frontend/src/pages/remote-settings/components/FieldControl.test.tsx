@@ -12,7 +12,7 @@ function config(values: Record<string, number> = {}, reportedAt = '2026-10-20T01
     getMeta: (key: string) => resolveFieldMeta(new Map(), key),
     fieldLabel: (key: string) => key,
     enumLabel: (key: string) => key,
-    isSynced: () => 'none', canEdit: () => true,
+    isSynced: () => 'none', canEdit: () => true, fixed: () => false, disabledReason: () => undefined,
     controlState: { reported_at: reportedAt },
   } as unknown as DeviceConfigApi
 }

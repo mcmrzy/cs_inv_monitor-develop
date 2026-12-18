@@ -1,4 +1,6 @@
 export const SUMMARY_FIELDS = [
+  'protocol', 'vendor_warning', 'vendor_protection', 'charge_limit_v', 'discharge_limit_v',
+  'charge_limit_a', 'discharge_limit_a', 'charge_allowed', 'discharge_allowed', 'cell_delta_mv',
   'layout', 'bms_online', 'age_ms', 'reported_at', 'expires_at', 'updated_at',
   'battery_count', 'voltage', 'current', 'soc', 'soh', 'soc_raw', 'soh_raw',
   'capacity_remain', 'capacity_full', 'capacity_design', 'warning_flag',
@@ -35,7 +37,7 @@ export function parseBmsSummary(realtime: Record<string, unknown> | null | undef
   const source = 'data' in outer ? object(outer.data) : outer
   const values = Object.fromEntries(SUMMARY_FIELDS.map(key => [key, source[key] ?? null])) as SummaryValues
   const incoming = Array.isArray(values.cell_voltages) ? values.cell_voltages : []
-  const cells = Array.from({ length: 16 }, (_, i) => {
+  const cells = Array.from({ length: values.layout === 1 ? Math.min(32, incoming.length) : 16 }, (_, i) => {
     const n = summaryNumber(incoming[i])
     return n !== null && Number.isInteger(n) && n > 0 && n <= 0xffff ? n : null
   })
@@ -57,11 +59,18 @@ export function summaryTimestamp(value: unknown): number | null {
 // BMS freshness is independent of the inverter's data_time/online envelope.
 export function bmsAvailability(summary: BmsSummary, now = Date.now()): BmsAvailability {
   const v = summary.values
-  if (v.layout !== 0) return 'unknown'
+  const panel = v.layout === 1 && ['PYLON', 'CSERGY', 'JBD A14'].includes(String(v.protocol))
+  if (v.layout !== 0 && !panel) return 'unknown'
   const expiry = summaryTimestamp(v.expires_at)
   if (expiry === null || expiry > now + 215_000) return 'unknown'
   if (expiry <= now) return 'expired'
   const count = summaryWord(v.battery_count), soc = summaryWord(v.soc_raw), age = summaryNumber(v.age_ms)
+  if (panel) {
+    if (v.bms_online === 0 || (age !== null && age >= 5000)) return 'offline'
+    const voltage = summaryNumber(v.voltage), percent = summaryNumber(v.soc)
+    return v.bms_online === 1 && age !== null && Number.isInteger(age) && age >= 0 &&
+      voltage !== null && voltage > 0 && percent !== null && percent >= 0 && percent <= 100 ? 'live' : 'unknown'
+  }
   if (v.bms_online === 0 || count === 0 || soc === 255 || (age !== null && age > 120_000)) return 'offline'
   if (v.bms_online !== 1 || count === null || count > 255 || soc === null || age === null || !Number.isInteger(age) || age < 0) return 'unknown'
   return 'live'

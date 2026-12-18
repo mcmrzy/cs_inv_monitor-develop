@@ -7,9 +7,12 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:home_widget/home_widget.dart';
 import 'package:inv_app/core/config/app_config.dart';
+import 'package:inv_app/core/services/android_app_update.dart';
 import 'package:inv_app/core/services/ble/ble_direct_service.dart';
+import 'package:inv_app/core/services/ble/ios_ble_reconnect.dart';
 import 'package:inv_app/core/services/service_locator.dart';
 import 'package:inv_app/core/services/domain_config_service.dart';
+import 'package:inv_app/core/services/endpoint_migration_service.dart';
 import 'package:inv_app/core/services/locale_service.dart';
 import 'package:inv_app/core/services/theme_service.dart';
 import 'package:inv_app/core/services/widget_update_service.dart';
@@ -48,14 +51,19 @@ void main() {
 
   runZonedGuarded(() async {
     WidgetsFlutterBinding.ensureInitialized();
+    try {
+      await configureIosBleRestoration();
+    } catch (error) {
+      debugPrint('BLE state restoration unavailable: $error');
+    }
 
   await SystemChrome.setPreferredOrientations([
     DeviceOrientation.portraitUp,
     DeviceOrientation.portraitDown,
   ]);
 
-  await ServiceLocator.init();
-  
+  await Future.wait([ServiceLocator.init(), AppConfig.loadInstalledVersion()]);
+
   // 初始化地区数据
   initChinaRegions();
   initGlobalRegions();
@@ -83,6 +91,8 @@ void main() {
 
   runApp(InvApp(notificationBloc: notificationBloc));
 
+  unawaited(AndroidAppUpdate.initialize());
+
   // 启动时恢复本地 OTA 升级结果的云端同步队列：
   // 上次断网/中断遗留的待同步记录在此重试（网络恢复时也会自动重试）
   unawaited(getIt<LocalOtaResultSyncQueue>().start());
@@ -99,6 +109,7 @@ void main() {
 
   // 站点域名配置：异步拉取后端下发的下载域/前端域（失败保留构建期默认值）
   unawaited(getIt<DomainConfigService>().refresh());
+  unawaited(getIt<EndpointMigrationService>().start());
 
   // BLE 直连恢复 + 离线日志同步（首帧渲染后异步执行，不阻塞冷启动）
   unawaited(_restoreBleServices());

@@ -57,8 +57,8 @@ func TestParseHeartbeatV3RawStruct(t *testing.T) {
 	require.InDelta(t, 1240.0, *s.PV.TotalPower, 0.0001)
 
 	// ac（AFoutputVolt 0.1V、频率 0.1Hz、电流 0.01A、功率 1W）
-	require.InDelta(t, 230.0, *s.AC.Voltage, 0.0001)      // 2300×0.1
-	require.InDelta(t, 50.0, *s.AC.Frequency, 0.0001)     // 500×0.1
+	require.InDelta(t, 230.0, *s.AC.Voltage, 0.0001)  // 2300×0.1
+	require.InDelta(t, 50.0, *s.AC.Frequency, 0.0001) // 500×0.1
 	require.InDelta(t, 1870.0, *s.AC.ActivePower, 0.0001)
 	require.InDelta(t, 8.5, *s.AC.Current, 0.0001)        // 850×0.01
 	require.InDelta(t, 231.0, *s.AC.GridVoltage, 0.0001)  // 231×1V
@@ -68,9 +68,9 @@ func TestParseHeartbeatV3RawStruct(t *testing.T) {
 	require.InDelta(t, 5.0, *s.AC.LoadPercent, 0.0001)     // 50×0.1
 
 	// bat（Vbat 0.1V、Ibat 0.1A 带方向、功率 1W）
-	require.InDelta(t, 49.0, *s.Battery.Voltage, 0.0001)         // 490×0.1
+	require.InDelta(t, 49.0, *s.Battery.Voltage, 0.0001) // 490×0.1
 	require.InDelta(t, 80.0, *s.Battery.SOC, 0.0001)
-	require.InDelta(t, -6.9, *s.Battery.Current, 0.0001)         // bit3=Discharging → -69×0.1
+	require.InDelta(t, -6.9, *s.Battery.Current, 0.0001) // bit3=Discharging → -69×0.1
 	require.InDelta(t, 618.0, *s.Battery.DischargePower, 0.0001)
 
 	// eng（0.1kWh）
@@ -139,12 +139,12 @@ func TestPVVoltageFloor(t *testing.T) {
 	var flags uint32
 
 	require.InDelta(t, 0.0, *pvVoltageNormalized(at(0), &flags), 0.0001)
-	require.InDelta(t, 0.0, *pvVoltageNormalized(at(11), &flags), 0.0001)   // 残压
+	require.InDelta(t, 0.0, *pvVoltageNormalized(at(11), &flags), 0.0001) // 残压
 	require.InDelta(t, 0.0, *pvVoltageNormalized(at(59.9), &flags), 0.0001)
-	require.InDelta(t, 60.0, *pvVoltageNormalized(at(60), &flags), 0.0001)  // 边界保留
+	require.InDelta(t, 60.0, *pvVoltageNormalized(at(60), &flags), 0.0001) // 边界保留
 	require.InDelta(t, 350.0, *pvVoltageNormalized(at(350), &flags), 0.0001)
 	require.InDelta(t, 530.0, *pvVoltageNormalized(at(530), &flags), 0.0001) // 上界保留
-	require.Zero(t, flags&QualityOutOfRange) // 归零不是越界，不置质量位
+	require.Zero(t, flags&QualityOutOfRange)                                 // 归零不是越界，不置质量位
 
 	require.Nil(t, pvVoltageNormalized(at(600), &flags)) // >530V 仍判越界
 	require.NotZero(t, flags&QualityOutOfRange)
@@ -201,4 +201,77 @@ func TestParseHeartbeatV3EnergyBounds(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, s.Energy.ACChargeDaily)
 	require.NotZero(t, s.QualityFlags&QualityOutOfRange)
+}
+
+// Modbus models reuse the V3 word layout, with 60 Hz and a 12 kW model.
+func TestParseHeartbeatV3ModbusModelLimits(t *testing.T) {
+	run := strings.Split(strings.Trim(v3RunSample, "[]"), ",")
+	run[wordACOutputFreq] = "600"
+	run[wordGridFreq] = "600"
+	run[wordOutputWatt] = "12000"
+	run[wordPpv] = "14000"
+	ts := int64(1789974000)
+	payload := v3Envelope("["+strings.Join(run, ",")+"]", ts)
+
+	legacy, err := ParseHeartbeatV3("TEST", payload, time.Unix(ts+1, 0))
+	require.NoError(t, err)
+	require.Nil(t, legacy.AC.Frequency)
+	require.Nil(t, legacy.AC.ActivePower)
+	require.Nil(t, legacy.PV.TotalPower)
+
+	panel, err := ParseHeartbeatV3("TEST", payload, time.Unix(ts+1, 0), "12KU")
+	require.NoError(t, err)
+	require.InDelta(t, 60, *panel.AC.Frequency, 0.001)
+	require.InDelta(t, 60, *panel.AC.GridFrequency, 0.001)
+	require.InDelta(t, 12000, *panel.AC.ActivePower, 0.001)
+	require.InDelta(t, 14000, *panel.PV.TotalPower, 0.001)
+
+	for _, code := range []string{"PWR2KH12H1", "3KU", "6KU"} {
+		panel, err = ParseHeartbeatV3("TEST", payload, time.Unix(ts+1, 0), code)
+		require.NoError(t, err)
+		require.InDelta(t, 60, *panel.AC.Frequency, 0.001)
+		require.Nil(t, panel.AC.ActivePower)
+	}
+}
+
+func TestParseHeartbeatV3ModbusGridPower(t *testing.T) {
+	for _, wire := range []struct {
+		word, name string
+		want       float64
+	}{
+		{"1000", "import", 1000}, {"64536", "export", -1000}, {"0", "idle", 0},
+	} {
+		t.Run(wire.name, func(t *testing.T) {
+			run := strings.Split(strings.Trim(v3RunSample, "[]"), ",")
+			run[wordACInWatt], run[wordACChrWatt], run[wordACDisChrWatt] = wire.word, wire.word, wire.word
+			run[wordBoostTemp], run[wordInvertTemp], run[wordBusVolt] = "null", "null", "null"
+			ts := int64(1789974000)
+			sample, err := ParseHeartbeatV3("PANEL", v3Envelope("["+strings.Join(run, ",")+"]", ts), time.Unix(ts+1, 0), "3KU")
+			require.NoError(t, err)
+			require.NotNil(t, sample.AC.ACInputPower)
+			require.Equal(t, wire.want, *sample.AC.ACInputPower)
+			require.Nil(t, sample.AC.ACChargePower)
+			require.Nil(t, sample.AC.ACBypassPower)
+			require.Nil(t, sample.System.InverterTemperature)
+			require.NotZero(t, sample.QualityFlags&QualityPartial)
+		})
+	}
+}
+
+func TestParseHeartbeatV3ModbusRetainsValidPowerControlVoltage(t *testing.T) {
+	run := strings.Split(strings.Trim(v3RunSample, "[]"), ",")
+	ts := int64(1789974000)
+	for _, model := range []string{"PWR2KH12H1", "3KU", "6KU", "12KU"} {
+		for _, volts := range []int{5, 200, 251, 260, 261} {
+			run[wordACOutputVolt] = strconv.Itoa(volts)
+			sample, err := ParseHeartbeatV3("PANEL", v3Envelope("["+strings.Join(run, ",")+"]", ts), time.Unix(ts+1, 0), model)
+			require.NoError(t, err)
+			if volts <= 260 {
+				require.NotNil(t, sample.AC.Voltage, "%s at %d V", model, volts)
+				require.Equal(t, float64(volts), *sample.AC.Voltage)
+			} else {
+				require.Nil(t, sample.AC.Voltage)
+			}
+		}
+	}
 }

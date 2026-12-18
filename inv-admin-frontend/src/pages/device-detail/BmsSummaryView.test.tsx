@@ -30,6 +30,29 @@ function view(overrides: Record<string, unknown> = {}, error?: unknown) {
 beforeEach(() => { vi.spyOn(Date, 'now').mockReturnValue(NOW); useLocaleStore.setState({ lang: 'zh' }) })
 afterEach(() => { cleanup(); vi.restoreAllMocks(); useLocaleStore.setState({ lang: 'zh' }) })
 
+describe('Panel BMS presentation', () => {
+  it('selects C32 and keeps vendor codes separate from CMD08 alarms', () => {
+    const { container } = view({ layout: 1, protocol: 'CSERGY', soc_raw: 255, soc: 25.5, age_ms: 300,
+      cell_voltages: Array.from({ length: 32 }, (_, i) => 3300 + i), warning_flag: 2, vendor_warning: 2,
+      charge_limit_v: 56.2, discharge_allowed: false })
+    expect(screen.getByRole('meter')).toHaveAttribute('aria-valuenow', '25.5')
+    fireEvent.click(screen.getByRole('button', { name: 'C32' }))
+    expect(screen.getByTestId('cmd08-selected-cell')).toHaveTextContent('3331 mV')
+    expect(container.querySelector('.cmd08-flags')).toHaveTextContent('56.2 V')
+    expect(container).not.toHaveTextContent('单体欠压')
+    expect(container).not.toHaveTextContent('deviceDetail.summary.')
+  })
+  it('shows PYLON pack and extrema without inventing any cell', () => {
+    const { container } = view({ layout: 1, protocol: 'PYLON', age_ms: 100, battery_count: null,
+      cell_voltages: [], cell_delta_mv: 205, voltage: 51.237 })
+    expect(container.querySelector('.cmd08-summary')).toHaveTextContent('51.237')
+    expect(container.querySelector('.cmd08-cell-stats')).toHaveTextContent('3500')
+    expect(container.querySelector('.cmd08-cell-stats')).toHaveTextContent('205')
+    expect(screen.queryByRole('button', { name: 'C01' })).toBeNull()
+    expect(screen.queryByTestId('cmd08-selected-cell')).toBeNull()
+  })
+})
+
 describe('Production CMD08 BMS presentation', () => {
   it('shows populated layout 0 temperatures and charging voltage', () => {
     const { container } = view({ cell_temperatures: [-5, 0, 25, 30], max_cell_temp: 30, min_cell_temp: -5, charging_voltage: 56 })

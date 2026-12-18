@@ -72,3 +72,17 @@ func TestCORSDoesNotEnableCredentialedWildcard(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, w.Code)
 	assert.Empty(t, w.Header().Get("Access-Control-Allow-Origin"))
 }
+
+func TestCORSPreflightAllowsEnergyScheduleVersion(t *testing.T) {
+	router := gin.New()
+	router.Use(CORS([]string{"https://admin.example.com"}))
+	req := httptest.NewRequest(http.MethodOptions, "/api/v1/devices/by-sn/INV001/energy-schedule", nil)
+	req.Header.Set("Origin", "https://admin.example.com")
+	req.Header.Set("Access-Control-Request-Method", "PUT")
+	req.Header.Set("Access-Control-Request-Headers", "content-type,if-match")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, req)
+	assert.Equal(t, http.StatusNoContent, response.Code)
+	assert.Contains(t, response.Header().Get("Access-Control-Allow-Headers"), "If-Match")
+	assert.Contains(t, response.Header().Get("Access-Control-Expose-Headers"), "ETag")
+}

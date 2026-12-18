@@ -121,7 +121,7 @@ const DownloadPage: React.FC = () => {
       // API 域是版本元数据的权威来源；下载域同源别名只作容灾回退。
       // ESA 曾长期缓存同源别名，因此不能让“旧但格式合法”的响应遮蔽最新版本。
       const endpoints = [
-        'https://api.jiuxiaoyw.online/api/v1/ota/app/latest?platform=android',
+        '/api/v1/ota/app/latest?platform=android',
         '/app-release-info?platform=android',
       ]
       for (const endpoint of endpoints) {
@@ -133,7 +133,7 @@ const DownloadPage: React.FC = () => {
             typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
               ? AbortSignal.timeout(5000)
               : undefined
-          const res = await fetch(endpoint, { signal })
+          const res = await fetch(endpoint, { signal, cache: 'no-store' })
           if (!res.ok) continue
           const payload = (await res.json()) as { code?: number; data?: LatestRelease }
           if (payload?.data?.available !== undefined) {

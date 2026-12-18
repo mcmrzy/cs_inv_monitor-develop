@@ -44,6 +44,8 @@ import StatusBadge from '@/components/StatusBadge'
 import { canControlDeviceFirmware } from '@/router/routeAccess'
 import {
   firmwareModuleLabel,
+  isStableRollbackTarget,
+  type RollbackResource,
   normalizeFirmwareTarget,
   canRemoteUpgradeFirmwareModule,
 } from './firmwarePresentation'
@@ -55,7 +57,7 @@ import type {
   FirmwareResource,
 } from '@/types'
 
-const { Text, Title } = Typography
+const { Text } = Typography
 
 const VERSION_STATE_MAP: Record<string, { i18nKey: string; color: string }> = {
   unreported: { i18nKey: 'ota.moduleStateUnreported', color: 'default' },
@@ -136,6 +138,7 @@ const DeviceFirmwareUpgradeTab: React.FC = () => {
   const {
     data: resources = [],
     isLoading: resourcesLoading,
+    isFetching: refreshingResources,
     error: resourcesError,
     refetch: refetchResources,
   } = useQuery({
@@ -144,7 +147,7 @@ const DeviceFirmwareUpgradeTab: React.FC = () => {
       otaApi.getFirmwareResources(selectedSn!, upgradeTarget?.target).then((r) => {
         const d = r.data?.data ?? r.data ?? {}
         const list = d?.items ?? (Array.isArray(d) ? d : [])
-        return (Array.isArray(list) ? list : []) as FirmwareResource[]
+        return (Array.isArray(list) ? list : []) as RollbackResource[]
       }),
     enabled: !!selectedSn && resourcesNeeded,
   })
@@ -256,8 +259,13 @@ const DeviceFirmwareUpgradeTab: React.FC = () => {
     })
   }
 
+  const rollbackOptions = resources.filter((fw) =>
+    isStableRollbackTarget(fw, upgradeTarget?.target, upgradeTarget?.current_version),
+  )
+  const rollbackReady = canControl && !!selectedSn && !refreshingResources && !resourcesError &&
+    rollbackOptions.some((fw) => Number(fw.id) === Number(rollbackResource?.id))
   const handleRollback = () => {
-    if (!selectedSn || !rollbackResource) return
+    if (!rollbackReady || !selectedSn || !rollbackResource) return
     rollbackMutation.mutate({
       device_sn: selectedSn,
       firmware_id: Number(rollbackResource.id),
@@ -679,7 +687,7 @@ const DeviceFirmwareUpgradeTab: React.FC = () => {
         confirmLoading={rollbackMutation.isPending}
         destroyOnClose
         width={520}
-        okButtonProps={{ disabled: !canControl }}
+        okButtonProps={{ disabled: !rollbackReady }}
       >
         {resourcesError && !upgradeOpen && (
           <QueryErrorAlert error={resourcesError} onRetry={() => void refetchResources()} style={{ marginBottom: 12 }} />
@@ -692,10 +700,10 @@ const DeviceFirmwareUpgradeTab: React.FC = () => {
             loading={resourcesLoading && !upgradeOpen}
             value={rollbackResource ? Number(rollbackResource.id) : undefined}
             onChange={(id) => {
-              const found = resources.find((fw) => Number(fw.id) === id) || null
+              const found = rollbackOptions.find((fw) => Number(fw.id) === id) || null
               setRollbackResource(found)
             }}
-            options={resources.map((fw) => ({
+            options={rollbackOptions.map((fw) => ({
               label: fw.version,
               value: Number(fw.id),
             }))}

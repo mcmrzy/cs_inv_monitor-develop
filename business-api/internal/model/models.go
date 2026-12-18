@@ -51,25 +51,28 @@ type Station struct {
 }
 
 type Device struct {
-	ID             int64   `json:"id"`
-	SN             string  `json:"sn"`
-	Model          string  `json:"model"`
-	ModelID        int64   `json:"model_id"`
-	ModelCategory  string  `json:"model_category"`
-	Manufacturer   string  `json:"manufacturer"`
-	FirmwareArm    string  `json:"firmware_arm"`
-	FirmwareEsp    string  `json:"firmware_esp"`
-	FirmwareDSP    string  `json:"firmware_dsp"`
-	FirmwareBMS    string  `json:"firmware_bms"`
-	MainVersion    string  `json:"main_version"`
-	DeviceType     string  `json:"device_type"`
-	RatedPower     float64 `json:"rated_power"`
-	RatedPowerW    int     `json:"rated_power_w"` // V2.1：协议原值 W（rated_power 为派生 kW）
-	RatedVoltage   float64 `json:"rated_voltage"`
-	RatedFreq      float64 `json:"rated_freq"`
-	BatteryVoltage float64 `json:"battery_voltage"`
-	BatteryType    string  `json:"battery_type"`
-	CellCount      int     `json:"cell_count"`
+	BoundModel     string         `json:"bound_model,omitempty"`
+	ReportedModel  string         `json:"reported_model,omitempty"`
+	Diagnostics    map[string]any `json:"diagnostics,omitempty"`
+	ID             int64          `json:"id"`
+	SN             string         `json:"sn"`
+	Model          string         `json:"model"`
+	ModelID        int64          `json:"model_id"`
+	ModelCategory  string         `json:"model_category"`
+	Manufacturer   string         `json:"manufacturer"`
+	FirmwareArm    string         `json:"firmware_arm"`
+	FirmwareEsp    string         `json:"firmware_esp"`
+	FirmwareDSP    string         `json:"firmware_dsp"`
+	FirmwareBMS    string         `json:"firmware_bms"`
+	MainVersion    string         `json:"main_version"`
+	DeviceType     string         `json:"device_type"`
+	RatedPower     float64        `json:"rated_power"`
+	RatedPowerW    int            `json:"rated_power_w"` // V2.1：协议原值 W（rated_power 为派生 kW）
+	RatedVoltage   float64        `json:"rated_voltage"`
+	RatedFreq      float64        `json:"rated_freq"`
+	BatteryVoltage float64        `json:"battery_voltage"`
+	BatteryType    string         `json:"battery_type"`
+	CellCount      int            `json:"cell_count"`
 	// V2.1 只读信息扩展（096 迁移列）
 	Phase              string                 `json:"phase"`
 	InverterModule     string                 `json:"inverter_module"`
@@ -441,6 +444,7 @@ type Firmware struct {
 	FileSHA256           string     `json:"file_sha256"`
 	SecurityVersion      uint32     `json:"security_version"`
 	ReleaseSignature     string     `json:"release_signature"`
+	SignatureState       string     `json:"signature_state,omitempty"`
 	Changelog            string     `json:"changelog"`
 	IsForce              bool       `json:"is_force"`
 	UploadedBy           int64      `json:"uploaded_by"`

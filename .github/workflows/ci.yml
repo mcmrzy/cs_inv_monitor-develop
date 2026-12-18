@@ -53,6 +53,38 @@ jobs:
           name: go-coverage-${{ matrix.module }}
           path: ${{ matrix.module }}/coverage.out
 
+  operations-postgres:
+    name: Device, energy and rollout checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: review
+          POSTGRES_PASSWORD: local_ci_only
+          POSTGRES_DB: review
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U review -d review"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.9'
+          cache-dependency-path: business-api/go.sum
+      - name: Verify PostgreSQL behavior in isolated schemas
+        working-directory: business-api
+        env:
+          TEST_OTA_HARDWARE_DSN: postgres://review:local_ci_only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/review?sslmode=disable
+        run: |
+          export ENERGY_TEST_POSTGRES="$TEST_OTA_HARDWARE_DSN"
+          export TEST_DATABASE_URL="$TEST_OTA_HARDWARE_DSN"
+          go test -tags=integration ./internal/handler ./internal/service ./internal/repository -count=1 -v \
+            -run '^Test(CommandResultPostgresStagesAndIdempotency|ControlDeliveryPostgres|CommandTransportCannotRegressDeviceResult|DirectCapabilitiesBySNDoNotAdvertiseOrExecuteAC|DeviceIssueAndCommandQueries|EnergySchedulePostgresLifecycle|AppRolloutFallback|OTARollbackPublishRequiresPublishedModelTarget|OTARollbackSelectionUsesModelTargetAndPreservesHistory)$'
+
   frontend-check:
     name: Frontend Build & Test
     runs-on: ubuntu-latest

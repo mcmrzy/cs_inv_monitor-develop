@@ -41,7 +41,7 @@ beforeEach(() => {
     { command_code: 'query_config', is_enabled: true },
   ] } })
   mocks.getCommands.mockResolvedValue({ data: { data: { items: [] } } })
-  mocks.getRealtime.mockResolvedValue({ data: { data: { online: true, realtime: { ac_output_voltage: 0 } } } })
+  mocks.getRealtime.mockResolvedValue({ data: { data: { online: true, data_time: new Date().toISOString(), realtime: { ac_output_voltage: 0 } } } })
   useAuthStore.setState({ permissions: ['devices:control'] })
   state = {
     reported: { set_output_priority: 1 }, desired: { set_output_priority: 0, set_buzzer: 1 },
@@ -53,6 +53,49 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.useRealTimers() })
 
 describe('设备实际参数与读取闭环', () => {
+  it('发送结果未知时只跟踪原任务，忽略其他任务并等待设备确认', async () => {
+    mocks.getControlCapabilities.mockResolvedValue({ data: { data: [{ command_code: 'ac_on', is_enabled: true }] } })
+    await setup(true)
+    await waitFor(() => expect(cfg.canSendPower('ac_on')).toBe(true))
+    vi.useFakeTimers()
+    mocks.sendCommand.mockRejectedValueOnce({ response: { status: 503, data: {
+      reject_code: 'DELIVERY_UNKNOWN', task_id: 'original',
+    } } })
+    mocks.getCommands.mockResolvedValue({ data: { data: { items: [
+      { task_id: 'another', status: 'success', data: { stage: 'applied' } },
+      { task_id: 'original', status: 'pending' },
+    ] } } })
+    act(() => cfg.sendPower('ac_on'))
+    await act(async () => { mocks.confirm.mock.calls[0][0].onOk() })
+    expect(cfg.sendingKey).toBe('ac_on')
+    expect(mocks.warning).toHaveBeenCalledWith('remote.deliveryTracking')
+    expect(mocks.getCommands).toHaveBeenCalledWith('test-sn', { task_id: 'original', page_size: 1 })
+    expect(mocks.error).not.toHaveBeenCalled()
+    expect(mocks.success).not.toHaveBeenCalled()
+    act(() => cfg.sendPower('ac_on'))
+    mocks.getCommands.mockResolvedValue({ data: { data: { items: [
+      { task_id: 'original', status: 'success', data: { stage: 'completed' } },
+    ] } } })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_100) })
+    expect(mocks.success).toHaveBeenCalledWith('remote.readbackVerified')
+    expect(cfg.sendingKey).toBeNull()
+    expect(mocks.sendCommand).toHaveBeenCalledTimes(1)
+  })
+
+  it('读取投递不确定时保留读取前的基准，只接受更新的回报', async () => {
+    await setup(true)
+    vi.useFakeTimers()
+    mocks.sendCommand.mockRejectedValueOnce({ response: { data: { reject_code: 'DELIVERY_UNKNOWN', task_id: 'read-id' } } })
+    await act(async () => { await cfg.readCurrent() })
+    expect(cfg.reading).toBe(true)
+    expect(mocks.getCommands).toHaveBeenCalledWith('test-sn', { task_id: 'read-id', page_size: 1 })
+    expect(mocks.success).not.toHaveBeenCalled()
+    state = { ...state, reported_at: '2026-10-20T01:00:01Z' }
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_100) })
+    expect(mocks.success).toHaveBeenCalledWith('remote.readSuccess')
+    expect(mocks.sendCommand).toHaveBeenCalledTimes(1)
+  })
+
   it('设备回报值覆盖历史下发值，未回报字段保持未知', async () => {
     await setup(true)
     expect(cfg.getEditValue('set_output_priority')).toBe(1)
@@ -90,11 +133,22 @@ describe('设备实际参数与读取闭环', () => {
 
   it('命令下发失败时结束读取并显示错误', async () => {
     await setup(true)
-    mocks.sendCommand.mockRejectedValueOnce({ response: { data: { reject_detail: 'offline', message: 'rejected' } } })
+    mocks.sendCommand.mockRejectedValueOnce({ response: { data: { reject_code: 'DEVICE_OFFLINE', task_id: 'do-not-track', reject_detail: 'offline', message: 'rejected' } } })
     await act(async () => { await cfg.readCurrent() })
     expect(cfg.reading).toBe(false)
     expect(mocks.error).toHaveBeenCalledWith('remote.commandSendFailed: offline')
+    expect(mocks.getCommands).not.toHaveBeenCalledWith('test-sn', { task_id: 'do-not-track', page_size: 1 })
     expect(mocks.success).not.toHaveBeenCalled()
+  })
+
+  it('投递未知但无有效任务号时不将其他命令当成回执', async () => {
+    await setup(true)
+    mocks.sendCommand.mockRejectedValueOnce({ response: { data: { reject_code: 'DELIVERY_UNKNOWN', task_id: ' ' } } })
+    await act(async () => { await cfg.readCurrent() })
+    expect(cfg.reading).toBe(false)
+    expect(mocks.warning).toHaveBeenCalledWith('remote.taskIdMissing')
+    expect(mocks.success).not.toHaveBeenCalled()
+    expect(mocks.sendCommand).toHaveBeenCalledTimes(1)
   })
 
   it('空配置回报不会把本次读取标记为成功', async () => {
@@ -203,4 +257,38 @@ describe('设备实际参数与读取闭环', () => {
     await waitFor(() => expect(mocks.success).toHaveBeenCalledWith('remote.readbackVerified'))
   })
 
+})
+
+it('rechecks AC telemetry when a confirmation dialog is left open', async () => {
+  mocks.getControlCapabilities.mockResolvedValue({ data: { data: [{ command_code: 'ac_on', is_enabled: true }] } })
+  await setup(true)
+  await waitFor(() => expect(cfg.canSendPower('ac_on')).toBe(true))
+  act(() => cfg.sendPower('ac_on'))
+  vi.useFakeTimers()
+  vi.setSystemTime(Date.now() + 301_000)
+  await act(async () => { mocks.confirm.mock.calls[0][0].onOk() })
+  expect(mocks.sendCommand).not.toHaveBeenCalled()
+})
+
+it('blocks power when only the communication board is online', async () => {
+  mocks.getControlCapabilities.mockResolvedValue({ data: { data: [{ command_code: 'ac_on', is_enabled: true }] } })
+  mocks.getRealtime.mockResolvedValue({ data: { data: { online: true, data_time: new Date().toISOString(),
+    diagnostics: { state: 'inverter_fault' }, realtime: { ac_output_voltage: 0 } } } })
+  await setup(true)
+  await waitFor(() => expect(mocks.getRealtime).toHaveBeenCalled())
+  expect(cfg.powerCommand).toBeUndefined()
+  expect(cfg.canSendPower('ac_on')).toBe(false)
+})
+
+it('rechecks permissions when confirming a previously opened parameter dialog', async () => {
+  const command = 'set_buzzer'
+  mocks.getConfigSchema.mockResolvedValue({ data: { data: [{ param_key: command, control_type: 'boolean' }] } })
+  mocks.getControlCapabilities.mockResolvedValue({ data: { data: [{ command_code: command, is_enabled: true }] } })
+  await setup(true)
+  await waitFor(() => expect(cfg.canEdit(command)).toBe(true))
+  act(() => cfg.sendValue(cfg.getMeta(command), 1))
+  act(() => useAuthStore.setState({ permissions: [] }))
+  await waitFor(() => expect(cfg.canEdit(command)).toBe(false))
+  await act(async () => { mocks.confirm.mock.calls[0][0].onOk() })
+  expect(mocks.sendCommand).not.toHaveBeenCalled()
 })

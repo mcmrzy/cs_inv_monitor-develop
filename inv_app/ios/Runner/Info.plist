@@ -65,6 +65,22 @@
 	<string>用于发现局域网内的逆变器设备。</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>用于扫描并连接逆变器设备进行配置。</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+	</array>
+	<key>NSAccessorySetupSupports</key>
+	<array>
+		<string>Bluetooth</string>
+	</array>
+	<key>NSAccessorySetupKitSupports</key>
+	<array>
+		<string>Bluetooth</string>
+	</array>
+	<key>NSAccessorySetupBluetoothServices</key>
+	<array>
+		<string>43534956-5052-1000-8000-00805F9B34FB</string>
+	</array>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>用于扫描并连接逆变器设备进行配置。</string>
 </dict>

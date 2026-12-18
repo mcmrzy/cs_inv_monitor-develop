@@ -31,6 +31,7 @@ void main() {
   late MockJVerifyLoginUseCase mockJVerifyLoginUseCase;
   late MockStorageService mockStorageService;
   late MockJPushService mockJPushService;
+  late bool cloudRoutePrepared;
 
   setUp(() {
     mockLoginUseCase = MockLoginUseCase();
@@ -52,6 +53,7 @@ void main() {
     mockJVerifyLoginUseCase = MockJVerifyLoginUseCase();
     mockStorageService = MockStorageService();
     mockJPushService = MockJPushService();
+    cloudRoutePrepared = false;
 
     // AuthBloc 依赖 isSystemAdmin/permissions 存储（新组织架构），提供默认 stub
     when(() => mockStorageService.getIsSystemAdmin())
@@ -101,6 +103,10 @@ void main() {
       jverifyLoginUseCase: mockJVerifyLoginUseCase,
       storageService: mockStorageService,
       jpushService: mockJPushService,
+      prepareCloudLogin: () async {
+        await Future<void>.delayed(Duration.zero);
+        cloudRoutePrepared = true;
+      },
     );
   });
 
@@ -212,16 +218,17 @@ void main() {
     );
 
     blocTest<AuthBloc, AuthState>(
-      'emits [AuthLoading, AuthError] on login failure',
+      'prepares the cloud route before submitting account login',
       build: () {
         when(
           () => mockLoginUseCase(
             account: any(named: 'account'),
             password: any(named: 'password'),
           ),
-        ).thenAnswer(
-          (_) async => left<Failure, LoginResponse>(createTestServerFailure()),
-        );
+        ).thenAnswer((_) async {
+          expect(cloudRoutePrepared, isTrue);
+          return left<Failure, LoginResponse>(createTestServerFailure());
+        });
         return authBloc;
       },
       act: (bloc) => bloc.add(

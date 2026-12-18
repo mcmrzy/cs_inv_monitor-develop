@@ -43,19 +43,17 @@ describe('locale catalogs', () => {
     const missing = new Set<string>()
 
     for (const source of Object.values(productionSources)) {
-      for (const match of source.matchAll(/\bt\(\s*(['"])([^'"]+)\1/g)) {
+      for (const match of source.matchAll(/\bt\(\s*(['"])([^'"]+)\1\s*([+,)])/g)) {
         const key = match[2]
-        if (!Object.prototype.hasOwnProperty.call(locales.zh, key)) missing.add(key)
+        // Concatenated keys are prefixes. Require a real catalog family for
+        // those, while checking complete literal keys (including remote.*) exactly.
+        if (match[3] === '+') {
+          if (!Object.keys(locales.zh).some((entry) => entry.startsWith(key))) missing.add(key)
+        } else if (!Object.prototype.hasOwnProperty.call(locales.zh, key)) missing.add(key)
       }
     }
 
-    // Ignore remote settings translations that need manual completion
-    const ignoredKeys = Array.from(missing).filter(k => k.startsWith('remote.'))
-    const remainingMissing = Array.from(missing).filter(k => !k.startsWith('remote.'))
-    
-    console.log(`Ignored ${ignoredKeys.length} remote.xxx keys (manual translation pending):`, ignoredKeys.slice(0, 5))
-    
-    expect(remainingMissing.sort()).toEqual([])
+    expect([...missing].sort()).toEqual([])
   })
 
   it.each(['zh', 'en'] as const)('contains valid non-empty %s entries', (language) => {

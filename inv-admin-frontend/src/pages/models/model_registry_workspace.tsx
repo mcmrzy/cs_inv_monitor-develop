@@ -11,6 +11,7 @@ import {
 } from '@ant-design/icons'
 import useAuthStore from '@/stores/authStore'
 import useTranslation from '@/hooks/useTranslation'
+import FactoryCatalog from './FactoryCatalog'
 import {
   DeviceModelItem, FieldCatalogItem, ModelCommandCapability, ModelFieldCapability,
   modelApi, ProtocolFieldInput, ProtocolVersionItem,
@@ -392,11 +393,15 @@ const ModelRegistryWorkspace: React.FC = () => {
         }}>{t('models.registry.newProtocolDraft')}</Button>}
         <Table rowKey="id" loading={versionsQuery.isLoading} dataSource={versionsQuery.data || []} columns={protocolColumns} pagination={false} />
       </> },
+      { key: 'production', label: lang === 'zh' ? '生产资料' : 'Manufacturing records', children: <FactoryCatalog zh={lang === 'zh'} /> },
     ]} />
 
     <Drawer width={1040} open={!!selectedModel && !modelModalOpen} onClose={() => setSelectedModel(null)}
       title={selectedModel ? `${selectedModel.model_code} · ${selectedModel.model_name}` : ''} destroyOnHidden>
-      <Tabs items={drawerTabs} />
+      <Tabs items={selectedModel ? [...drawerTabs, {
+        key: 'production', label: lang === 'zh' ? '整机档案' : 'Product record',
+        children: <FactoryCatalog zh={lang === 'zh'} modelCode={selectedModel.model_code} />,
+      }] : drawerTabs} />
     </Drawer>
 
     <Modal title={selectedModel ? t('models.editModel') : t('models.addModel')} open={modelModalOpen} onCancel={() => { setModelModalOpen(false); setSelectedModel(null) }}

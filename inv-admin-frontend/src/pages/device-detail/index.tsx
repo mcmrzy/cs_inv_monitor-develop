@@ -122,7 +122,7 @@ const DeviceDetailPage: React.FC = () => {
           { key: 'stats', label: t('deviceDetail.tab.stats'), children: <EnergyStatsTab sn={sn} /> },
           { key: 'state', label: t('deviceDetail.tab.state'), children: <StateCenterTab sn={sn} /> },
           { key: 'health', label: t('deviceDetail.tab.healthDevice'), children: <HealthTab sn={sn} /> },
-          { key: 'diagnostics', label: t('deviceDetail.tab.diagnostics'), children: <DiagnosticsTab sn={sn} /> },
+          { key: 'diagnostics', label: t('deviceDetail.tab.diagnostics'), children: <DiagnosticsTab key={sn} sn={sn} /> },
           { key: 'strategy', label: t('deviceDetail.tab.strategy'), children: <StrategyTab sn={sn} /> },
           { key: 'install', label: t('deviceDetail.tab.install'), children: <InstallTab sn={sn} /> },
           { key: 'parallel', label: t('deviceDetail.tab.parallel'), children: <ParallelTab sn={sn} /> },

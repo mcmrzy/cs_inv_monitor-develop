@@ -1,4 +1,11 @@
 const zh = {
+  'hw.cvtePanel': '请先升级统一版面板。2KU、3KU、12KU 至少需要 0.6.76，6KU 并机至少需要 0.6.45。',
+  'hw.cvteApp': '目标 APP 版本',
+  'hw.cvteAppHint': '请按原厂发布资料填写控制板版本，上传对应机型的原厂 BIN。仅支持统一版面板 0.6.76 及以上、待机、站号 1、9600 波特率。12KU 仅限 12 kW 机型。',
+  'hw.cvteMain': 'CVTE 6KU 并机主控 · 目标主版本',
+  'hw.cvteSub': '目标次版本',
+  'hw.cvteHint': '上传原厂 InvertProject_EN.bin，按发布资料填写两组版本（各三段数字）。仅限待机、站号 1、9600 波特率。统一版面板 0.6.50 起允许降级，仍拒绝同版重刷。请使用有效的新签名发布，写入后将核对两组版本。',
+  'hw.cvteFormat': '请填写三段 0 到 255 的数字，用点分隔，不能为 0.0.0',
   'hw.unfreeze': '解除冻结',
   'hw.committed': '已提交',
   'hw.xlsxUnavailable': '当前未加载 Excel 解析器，请将台账另存为 CSV 后导入。',
@@ -22,6 +29,13 @@ const zh = {
   'hw.factory': '出厂台账', 'hw.serviceSource': '售后维修', 'hw.reviewSource': '人工核实', 'hw.empty': '暂无记录', 'hw.action': '操作', 'hw.at': '记录时间',
 }
 const en: Record<keyof typeof zh, string> = {
+  'hw.cvtePanel': 'Update the unified panel first. Minimum version is 0.6.76 for 2KU, 3KU and 12KU, or 0.6.45 for 6KU parallel.',
+  'hw.cvteApp': 'Target APP version',
+  'hw.cvteAppHint': 'Use the controller version from the vendor release notes and the original BIN for this model. Requires unified panel 0.6.76+, standby, address 1 and 9600 baud. Only 12 kW variants of 12KU are supported.',
+  'hw.cvteMain': 'CVTE 6KU parallel PCS · Target main version',
+  'hw.cvteSub': 'Target secondary version',
+  'hw.cvteHint': 'Upload the original InvertProject_EN.bin and enter both versions from the release notes. Requires standby, address 1 and 9600 baud. Unified panels from 0.6.50 allow downgrades with a fresh signed release. Reinstalling the same version is blocked. Both versions are checked after flashing.',
+  'hw.cvteFormat': 'Enter three numbers from 0 to 255 separated by dots, excluding 0.0.0',
   'hw.unfreeze': 'Unfreeze upgrades',
   'hw.committed': 'Committed',
   'hw.xlsxUnavailable': 'Excel parsing is unavailable. Save the ledger as CSV and import it.',

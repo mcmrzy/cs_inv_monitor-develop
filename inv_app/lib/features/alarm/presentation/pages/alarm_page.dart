@@ -266,6 +266,8 @@ class _AlarmPageState extends State<AlarmPage> {
         parsedCode = int.tryParse(str) ?? -1;
       }
     }
+    final displayCode =
+        AlarmCodeMapping.gridWarningLabel(parsedCode) ?? faultCode ?? '-';
     final alarmEntry =
         parsedCode >= 0 ? AlarmCodeMapping.getEntry(parsedCode) : null;
     final severity =
@@ -369,7 +371,7 @@ class _AlarmPageState extends State<AlarmPage> {
                     ),
                     SizedBox(height: 4.h),
                     Text(
-                      '${l10n.deviceLabel}: ${alarm['device_sn'] ?? '-'}  ${l10n.faultCodeLabel}: ${alarm['fault_code'] ?? '-'}',
+                      '${l10n.deviceLabel}: ${alarm['device_sn'] ?? '-'}  ${l10n.faultCodeLabel}: $displayCode',
                       style:
                           TextStyle(fontSize: 12.sp, color: AppColor.textHint(context)),
                     ),

@@ -3,7 +3,10 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
+import 'package:go_router/go_router.dart';
+import 'package:inv_app/core/services/android_app_update.dart';
 import 'package:inv_app/core/services/app_update_service.dart';
+import 'package:inv_app/core/services/ble/ble_device_manager.dart';
 import 'package:inv_app/core/services/service_locator.dart';
 import 'package:inv_app/core/theme/app_theme.dart';
 import 'package:inv_app/core/widgets/app_toast.dart';
@@ -29,7 +32,15 @@ class AppUpdateFlow {
       );
       if (!info.hasUpdate) return;
       if (!context.mounted || _promptShowing) return;
-      _showUpdateDialog(context, info);
+      final ready =
+          Platform.isAndroid ? await updateService.preparedAPK(info) : null;
+      if (!context.mounted || _promptShowing) return;
+      if (ready != null && await _tryStartupInstall(context, info, ready)) {
+        return;
+      }
+      if (context.mounted) {
+        _showUpdateDialog(context, info, ready: ready != null);
+      }
     } catch (_) {
       // 静默检查失败不打扰用户；关于页可手动再次检查
     }
@@ -48,7 +59,9 @@ class AppUpdateFlow {
         context: context,
         builder: (dialogContext) => AlertDialog(
           title: Text(l10n.str('version_check')),
-          content: Text(l10n.str('already_latest')),
+          content: Text(info.checkFailed
+              ? l10n.checkUpdateFailed
+              : l10n.str('already_latest'),),
           actions: [
             FilledButton(
               onPressed: () => Navigator.pop(dialogContext),
@@ -59,11 +72,63 @@ class AppUpdateFlow {
       );
       return false;
     }
-    _showUpdateDialog(context, info);
+    final ready =
+        Platform.isAndroid ? await updateService.preparedAPK(info) : null;
+    if (!context.mounted) return false;
+    _showUpdateDialog(context, info, ready: ready != null);
     return true;
   }
 
-  static void _showUpdateDialog(BuildContext context, AppUpdateInfo info) {
+  static Future<bool> _tryStartupInstall(
+    BuildContext context,
+    AppUpdateInfo info,
+    String path,
+  ) async {
+    final preferences = await AndroidAppUpdate.preferences();
+    if (!context.mounted ||
+        !preferences.download ||
+        !preferences.supportsSilent ||
+        !preferences.install ||
+        _promptShowing ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        GoRouter.maybeOf(context)?.routeInformationProvider.value.uri.path !=
+            '/home' ||
+        (getIt.isRegistered<BleDeviceManager>() &&
+            getIt<BleDeviceManager>()
+                .sessions
+                .values
+                .any((session) => session.isOtaInProgress))) {
+      return false;
+    }
+    _promptShowing = true;
+    final l10n = AppLocalizations.of(context)!;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final route = DialogRoute<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: Text(l10n.str('app_update_installing')),
+          content: const LinearProgressIndicator(),
+        ),
+      ),
+    );
+    navigator.push(route);
+    try {
+      return await getIt<AppUpdateService>().trySilentInstall(path, info);
+    } finally {
+      if (navigator.mounted && route.isActive) navigator.removeRoute(route);
+      _promptShowing = false;
+    }
+  }
+
+  static void _showUpdateDialog(
+    BuildContext context,
+    AppUpdateInfo info, {
+    bool ready = false,
+  }) {
     if (_promptShowing) return;
     _promptShowing = true;
 
@@ -99,19 +164,30 @@ class AppUpdateFlow {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    l10n.str('latest_version_label', {'version': info.latestVersionName}),
-                    style: TextStyle(fontSize: 15.sp, fontWeight: FontWeight.w600),
+                    l10n.str('latest_version_label', {
+                      'version': info.latestVersionName,
+                    }),
+                    style:
+                        TextStyle(fontSize: 15.sp, fontWeight: FontWeight.w600),
                   ),
                   SizedBox(height: 4.h),
                   Text(
-                    l10n.str('update_available_desc'),
-                    style: TextStyle(fontSize: 13.sp, color: AppColor.textHint(context)),
+                    l10n.str(
+                      ready ? 'app_update_ready' : 'update_available_desc',
+                    ),
+                    style: TextStyle(
+                      fontSize: 13.sp,
+                      color: AppColor.textHint(context),
+                    ),
                   ),
                   if (info.changelog.isNotEmpty) ...[
                     SizedBox(height: 12.h),
                     Text(
                       l10n.str('update_content'),
-                      style: TextStyle(fontSize: 13.sp, fontWeight: FontWeight.w600),
+                      style: TextStyle(
+                        fontSize: 13.sp,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                     SizedBox(height: 4.h),
                     Text(
@@ -182,13 +258,13 @@ class AppUpdateFlow {
                   onPressed: isDownloading
                       ? null
                       : () => _handleInstall(
-                          dialogContext,
-                          info,
-                          progress,
-                          receivedBytes,
-                          downloading,
-                          (token) => cancelToken = token,
-                        ),
+                            dialogContext,
+                            info,
+                            progress,
+                            receivedBytes,
+                            downloading,
+                            (token) => cancelToken = token,
+                          ),
                   child: Text(
                     Platform.isIOS
                         ? l10n.str('go_to_update')
@@ -232,7 +308,8 @@ class AppUpdateFlow {
 
     try {
       final updateService = getIt<AppUpdateService>();
-      final fileName = 'app-${info.latestVersionName}_b${info.latestVersionCode}.apk';
+      final fileName =
+          'app-${info.latestVersionName}_b${info.latestVersionCode}.apk';
 
       await updateService.downloadAndInstall(
         info.downloadUrl,
@@ -240,10 +317,13 @@ class AppUpdateFlow {
         expectedSha256: info.fileSha256,
         expectedMd5: info.fileMd5,
         expectedSize: info.fileSize,
+        release: info,
         cancelToken: token,
         onProgress: (value, bytes) {
-          progress.value = value;
-          receivedBytes.value = bytes;
+          if (dialogContext.mounted) {
+            progress.value = value;
+            receivedBytes.value = bytes;
+          }
         },
       );
 
@@ -264,7 +344,7 @@ class AppUpdateFlow {
         );
       }
     } finally {
-      downloading.value = false;
+      if (dialogContext.mounted) downloading.value = false;
     }
   }
 }

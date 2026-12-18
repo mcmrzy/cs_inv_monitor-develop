@@ -1,4 +1,5 @@
 import 'dart:math';
+import 'dart:async';
 import 'dart:ui' as ui;
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -6,11 +7,14 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:go_router/go_router.dart';
 import 'package:inv_app/core/services/realtime_data_service.dart';
+import 'package:inv_app/core/entities/inverter_data.dart';
+import 'package:inv_app/core/services/connection_mode_service.dart';
 import 'package:inv_app/core/services/network_status_service.dart';
 import 'package:inv_app/core/services/data_cache_service.dart';
 import 'package:inv_app/core/services/service_locator.dart';
 import 'package:inv_app/core/utils/timezone_utils.dart';
 import 'package:inv_app/core/utils/device_card_data.dart';
+import 'package:inv_app/core/utils/grid_power.dart';
 import 'package:inv_app/features/station/presentation/bloc/station_bloc.dart';
 import 'package:inv_app/core/widgets/styled_refresh_indicator.dart';
 import 'package:inv_app/core/theme/app_theme.dart';
@@ -54,6 +58,15 @@ class _StationDetailPageState extends State<StationDetailPage>
   String _selectedDeviceSn = 'all';
   // 设备拖动排序模式：由设备编辑页“设备排序”入口开启
   bool _deviceSortMode = false;
+  Timer? _refreshTimer;
+  Timer? _batteryExpiryTimer;
+  String? _batteryExpirySn;
+  DateTime? _batteryExpiryDeadline;
+  bool _selectedBatteryExpired = false;
+  Timer? _gridExpiryTimer;
+  DateTime? _gridExpiryDeadline;
+  bool _gridExpired = false;
+  StreamSubscription<InverterRealtime>? _realtimeSubscription;
 
   @override
   void initState() {
@@ -72,6 +85,74 @@ class _StationDetailPageState extends State<StationDetailPage>
         .read<StationBloc>()
         .add(StationDetailRequested(stationId: widget.stationId));
     _fetchWeather();
+    _realtimeSubscription =
+        getIt<RealtimeDataService>().realtimeDataStream.listen((data) {
+      if (mounted &&
+          _selectedDeviceSn != 'all' &&
+          data.deviceSN == _selectedDeviceSn) {
+        setState(() {});
+      }
+    });
+    _refreshTimer = Timer.periodic(const Duration(seconds: 60), (_) {
+      if (!mounted ||
+          ModalRoute.of(context)?.isCurrent == false ||
+          (WidgetsBinding.instance.lifecycleState != null &&
+              WidgetsBinding.instance.lifecycleState !=
+                  AppLifecycleState.resumed)) {
+        return;
+      }
+      _refreshEnergyData();
+    });
+  }
+
+  void _refreshEnergyData() {
+    if (getIt.isRegistered<ConnectionModeService>() &&
+        getIt<ConnectionModeService>().isLocal) {
+      return;
+    }
+    if (_selectedDeviceSn == 'all') {
+      context.read<StationBloc>().add(
+            StationDetailRequested(stationId: widget.stationId),
+          );
+    } else {
+      unawaited(getIt<RealtimeDataService>().refresh(_selectedDeviceSn));
+    }
+  }
+
+  void _watchBatteryExpiry(DateTime? deadline) {
+    if (_batteryExpirySn == _selectedDeviceSn &&
+        _batteryExpiryDeadline == deadline) {
+      return;
+    }
+    _batteryExpiryTimer?.cancel();
+    _batteryExpirySn = _selectedDeviceSn;
+    _batteryExpiryDeadline = deadline;
+    _selectedBatteryExpired = false;
+    if (deadline == null) return;
+    final remaining = deadline.difference(DateTime.now());
+    if (remaining <= Duration.zero) {
+      _selectedBatteryExpired = true;
+      return;
+    }
+    // One redraw at the sample's validity boundary also handles unchanged
+    // responses and failed refreshes, neither of which emits a stream event.
+    _batteryExpiryTimer = Timer(remaining, () {
+      if (mounted) {
+        setState(() => _selectedBatteryExpired = true);
+      }
+    });
+  }
+
+  void _watchGridExpiry(DateTime? updatedAt) {
+    final deadline = updatedAt?.add(const Duration(minutes: 5));
+    if (_gridExpiryDeadline == deadline) return;
+    _gridExpiryTimer?.cancel();
+    _gridExpiryDeadline = deadline;
+    _gridExpired = deadline == null || !deadline.isAfter(DateTime.now());
+    if (_gridExpired) return;
+    _gridExpiryTimer = Timer(deadline!.difference(DateTime.now()), () {
+      if (mounted) setState(() => _gridExpired = true);
+    });
   }
 
   Future<void> _fetchWeather() async {
@@ -164,6 +245,10 @@ class _StationDetailPageState extends State<StationDetailPage>
 
   @override
   void dispose() {
+    _refreshTimer?.cancel();
+    _batteryExpiryTimer?.cancel();
+    _gridExpiryTimer?.cancel();
+    _realtimeSubscription?.cancel();
     _anim.dispose();
     super.dispose();
   }
@@ -204,6 +289,44 @@ class _StationDetailPageState extends State<StationDetailPage>
         }
         final ds = _cachedState;
         if (ds == null) {
+          if (state is StationError) {
+            return Scaffold(
+              appBar: AppBar(),
+              body: Center(
+                child: Padding(
+                  padding: EdgeInsets.all(24.w),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.cloud_off_rounded,
+                        size: 40.sp,
+                        color: AppColor.textSecondary(context),
+                      ),
+                      SizedBox(height: 16.h),
+                      Text(l10n.loadFailed, textAlign: TextAlign.center),
+                      SizedBox(height: 8.h),
+                      Text(
+                        l10n.translateError(state.message),
+                        textAlign: TextAlign.center,
+                      ),
+                      SizedBox(height: 16.h),
+                      FilledButton.icon(
+                        key: const ValueKey('station-detail-retry'),
+                        onPressed: () => context.read<StationBloc>().add(
+                              StationDetailRequested(
+                                stationId: widget.stationId,
+                              ),
+                            ),
+                        icon: const Icon(Icons.refresh_rounded),
+                        label: Text(l10n.retry),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          }
           return const Scaffold(
             body: SkeletonStationDetail(),
             bottomNavigationBar: null,
@@ -219,38 +342,52 @@ class _StationDetailPageState extends State<StationDetailPage>
           listener: (context, state) {
             if (state is DeviceUnbindSuccess) {
               AppToast.show(
-                  context, '${l10n.str('device_unbound', {})} - ${state.sn}',
-                  type: ToastType.success,);
+                context,
+                '${l10n.str('device_unbound', {})} - ${state.sn}',
+                type: ToastType.success,
+              );
               context.read<StationBloc>().add(
                     StationDetailRequested(stationId: widget.stationId),
                   );
             } else if (state is DeviceDeleteSuccess) {
               AppToast.show(
-                  context, '${l10n.str('device_deleted', {})} - ${state.sn}',
-                  type: ToastType.success,);
+                context,
+                '${l10n.str('device_deleted', {})} - ${state.sn}',
+                type: ToastType.success,
+              );
               context.read<StationBloc>().add(
                     StationDetailRequested(stationId: widget.stationId),
                   );
             } else if (state is DeviceRebindSuccess) {
               AppToast.show(
-                  context, '${l10n.str('device_rebound', {})} - ${state.sn}',
-                  type: ToastType.success,);
+                context,
+                '${l10n.str('device_rebound', {})} - ${state.sn}',
+                type: ToastType.success,
+              );
               context.read<StationBloc>().add(
                     StationDetailRequested(stationId: widget.stationId),
                   );
             } else if (state is DeviceBindSuccess) {
               AppToast.show(
-                  context, '${l10n.str('device_bound', {})} - ${state.sn}',
-                  type: ToastType.success,);
+                context,
+                '${l10n.str('device_bound', {})} - ${state.sn}',
+                type: ToastType.success,
+              );
               context.read<StationBloc>().add(
                     StationDetailRequested(stationId: widget.stationId),
                   );
             } else if (state is DeviceReorderSuccess) {
-              AppToast.show(context, l10n.str('device_order_saved', {}),
-                  type: ToastType.success,);
+              AppToast.show(
+                context,
+                l10n.str('device_order_saved', {}),
+                type: ToastType.success,
+              );
             } else if (state is StationError && state is! StationActionError) {
-              AppToast.show(context, l10n.translateError(state.message),
-                  type: ToastType.error,);
+              AppToast.show(
+                context,
+                l10n.translateError(state.message),
+                type: ToastType.error,
+              );
             }
           },
           child: Scaffold(
@@ -292,48 +429,89 @@ class _StationDetailPageState extends State<StationDetailPage>
   Widget _buildOverviewBody(dynamic station) {
     final name = station['station_name'] ?? station['name'] ?? '';
     // 在线口径与首页电站卡片统一：以 online_count 为准（status 由后端 SyncStationStatus 联动设备维护，避免两端不一致）
-    final online = ((station['online_count'] as num?)?.toInt() ?? 0) > 0;
+    var online = ((station['online_count'] as num?)?.toInt() ?? 0) > 0;
 
-    double pvW, loadW, battW, soc;
+    double pvW, loadW;
+    double? battW, soc, gridW;
     if (_selectedDeviceSn != 'all') {
       // 单设备模式：从 RealtimeDataService 获取该设备数据
       final rt = getIt<RealtimeDataService>().getLatestData(_selectedDeviceSn);
+      _watchGridExpiry(rt?.updatedAt);
+      final fresh = !_gridExpired &&
+          rt?.updatedAt != null &&
+          DateTime.now().difference(rt!.updatedAt!) >= Duration.zero &&
+          DateTime.now().difference(rt.updatedAt!) < const Duration(minutes: 5);
+      gridW = fresh ? measuredGridPower(rt.telemetryFields) : null;
       pvW = rt?.pv?.pvPower ?? 0;
       loadW = rt?.ac?.power ?? 0;
       final device = (_cachedState?.devices ?? [])
           .whereType<Map>()
           .where((d) => d['sn'] == _selectedDeviceSn)
           .firstOrNull;
+      final deviceStatus = device?['status'];
+      online =
+          rt?.onlineStatus?.online ?? (deviceStatus == 1 || deviceStatus == 2);
       final summary = rt?.bmsSummary ??
           (device == null
               ? null
               : deviceBattery(Map<String, dynamic>.from(device)));
+      _watchBatteryExpiry(
+        summary != null
+            ? summary.expiresAt
+            : rt?.updatedAt?.add(const Duration(minutes: 5)),
+      );
       if (summary != null) {
-        final live = summary.onlineAt(DateTime.now()) == true;
+        final live = !_selectedBatteryExpired &&
+            summary.onlineAt(DateTime.now()) == true;
         battW = live && summary.voltage != null && summary.current != null
             ? summary.voltage! * summary.current!
-            : 0;
-        soc = live ? summary.soc ?? 0 : 0;
-      } else if (rt?.battery != null) {
-        battW = rt!.battery!.voltage * rt.battery!.current;
-        soc = rt.battery!.soc;
+            : null;
+        soc = live ? summary.soc : null;
+      } else if (!_selectedBatteryExpired &&
+          rt?.battery != null &&
+          rt!.updatedAt != null &&
+          DateTime.now().difference(rt.updatedAt!) >= Duration.zero &&
+          DateTime.now().difference(rt.updatedAt!) <
+              const Duration(minutes: 5)) {
+        final battery = rt.battery!;
+        final hasMeasuredPower = const [
+          'battery_power',
+          'battery_charge_power',
+          'battery_discharge_power',
+        ].any((key) => rt.telemetryFields[key] is num);
+        battW = hasMeasuredPower
+            ? battery.power
+            : rt.telemetryFields['battery_voltage'] is num &&
+                    rt.telemetryFields['battery_current'] is num
+                ? battery.voltage * battery.current
+                : null;
+        soc = rt.telemetryFields['battery_soc'] is num ? battery.soc : null;
       } else {
-        battW = 0;
-        soc = 0;
+        battW = null;
+        soc = null;
       }
     } else {
+      _watchBatteryExpiry(null);
       pvW = (station['pv_power'] as num?)?.toDouble() ?? 0;
       loadW = (station['load_power'] as num?)?.toDouble() ?? 0;
-      battW = (station['batt_power'] as num?)?.toDouble() ?? 0;
-      soc = (station['batt_soc'] as num?)?.toDouble() ?? 0;
+      battW = deviceNumber(station['batt_power']);
+      soc = deviceNumber(station['batt_soc']);
+      final gridUpdatedAt =
+          DateTime.tryParse(station['grid_updated_at']?.toString() ?? '');
+      _watchGridExpiry(gridUpdatedAt);
+      gridW = !_gridExpired &&
+              gridUpdatedAt != null &&
+              !gridUpdatedAt.isAfter(DateTime.now())
+          ? deviceNumber(station['grid_power'])
+          : null;
     }
 
-    // 离线时功率/SOC 清零：能量流全零，动画自然停止
+    // 离线时停止功率动画；电池未知读数保留为缺失，不伪装成真实零值。
     final displayPvW = online ? pvW : 0.0;
     final displayLoadW = online ? loadW : 0.0;
-    final displayBattW = online ? battW : 0.0;
-    final displaySoc = online ? soc : 0.0;
-    const displayGridW = 0.0;
+    final displayBattW = online ? battW : null;
+    final displaySoc = online ? soc : null;
+    final displayGridW = online ? gridW : null;
     final todayKwh = (station['today_energy'] ?? 0.0).toDouble();
     final totalKwh = (station['total_energy'] ?? 0.0).toDouble();
     final monthKwh = (station['month_energy'] ?? 0.0).toDouble();
@@ -342,8 +520,12 @@ class _StationDetailPageState extends State<StationDetailPage>
     final coal = (totalKwh * 0.33).toStringAsFixed(1);
     final co2 = (totalKwh * 0.997).toStringAsFixed(1);
     final trees = (totalKwh * 0.05).toStringAsFixed(0);
-    final flows =
-        _computeFlows(displayPvW, displayBattW, displayGridW, displayLoadW);
+    final flows = _computeFlows(
+      displayPvW,
+      displayBattW ?? 0,
+      displayGridW ?? 0,
+      displayLoadW,
+    );
 
     return Stack(
       children: [
@@ -369,6 +551,7 @@ class _StationDetailPageState extends State<StationDetailPage>
             context
                 .read<StationBloc>()
                 .add(StationDetailRequested(stationId: widget.stationId));
+            if (_selectedDeviceSn != 'all') _refreshEnergyData();
             _fetchWeather();
           },
           child: ListView(
@@ -545,8 +728,11 @@ class _StationDetailPageState extends State<StationDetailPage>
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.devices_other,
-                size: 16.sp, color: AppColor.textSecondary(context),),
+            Icon(
+              Icons.devices_other,
+              size: 16.sp,
+              color: AppColor.textSecondary(context),
+            ),
             SizedBox(width: 6.w),
             Text(
               getSelectedDeviceName(),
@@ -580,6 +766,7 @@ class _StationDetailPageState extends State<StationDetailPage>
     );
     if (selected == null || !mounted) return;
     setState(() => _selectedDeviceSn = selected);
+    _refreshEnergyData();
   }
 
   Future<void> _openBatteryStorage() async {
@@ -590,8 +777,10 @@ class _StationDetailPageState extends State<StationDetailPage>
       if (selected != null && deviceCategory(selected) == 'inv') {
         _pushStorage(_selectedDeviceSn);
       } else {
-        AppToast.show(context,
-            AppLocalizations.of(context)!.str('storage_not_connected'),);
+        AppToast.show(
+          context,
+          AppLocalizations.of(context)!.str('storage_not_connected'),
+        );
       }
       return;
     }
@@ -602,70 +791,80 @@ class _StationDetailPageState extends State<StationDetailPage>
       final rt = getIt<RealtimeDataService>().getLatestData(sn);
       final summary = rt?.bmsSummary ?? deviceBattery(device);
       final installed = summary != null
-          ? summary.layout == 0 && (summary.batteryCount ?? 0) > 0
+          ? summary.installed
           : rt?.bms?.online == true;
       if (installed) candidates[sn] = device;
     }
     if (candidates.isEmpty) {
       AppToast.show(
-          context, AppLocalizations.of(context)!.str('storage_not_connected'),);
+        context,
+        AppLocalizations.of(context)!.str('storage_not_connected'),
+      );
       return;
     }
     var sn = candidates.keys.singleOrNull;
     sn ??= await showModalBottomSheet<String>(
-        context: context,
-        isScrollControlled: true,
-        builder: (ctx) => SafeArea(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.sizeOf(ctx).height * .7,
-            ),
-            child: ListView(
-              shrinkWrap: true,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.all(20),
-                  child: Text(AppLocalizations.of(ctx)!.deviceTypeStorage,
-                      style: const TextStyle(fontWeight: FontWeight.w600),),
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(ctx).height * .7,
+          ),
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              Padding(
+                padding: const EdgeInsets.all(20),
+                child: Text(
+                  AppLocalizations.of(ctx)!.deviceTypeStorage,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
-                for (final entry in candidates.entries)
-                  ListTile(
-                    key: ValueKey('storage-choice-${entry.key}'),
-                    leading: const Icon(Icons.battery_charging_full_rounded),
-                    title: Text('${entry.value['alias'] ?? ''}'.isEmpty
-                        ? entry.key : '${entry.value['alias']}',),
-                    subtitle: Text(entry.key),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => Navigator.pop(ctx, entry.key),
+              ),
+              for (final entry in candidates.entries)
+                ListTile(
+                  key: ValueKey('storage-choice-${entry.key}'),
+                  leading: const Icon(Icons.battery_charging_full_rounded),
+                  title: Text(
+                    '${entry.value['alias'] ?? ''}'.isEmpty
+                        ? entry.key
+                        : '${entry.value['alias']}',
                   ),
-              ],
-            ),
+                  subtitle: Text(entry.key),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.pop(ctx, entry.key),
+                ),
+            ],
           ),
         ),
-      );
+      ),
+    );
     if (sn != null && mounted) {
       _pushStorage(sn);
     }
   }
 
   void _pushStorage(String sn) {
-    final timezone = TimezoneUtils.getTimezoneFromStation(_cachedState?.station);
-    context.push('/device/${Uri.encodeComponent(sn)}/storage?tz=${Uri.encodeComponent(timezone)}');
+    final timezone =
+        TimezoneUtils.getTimezoneFromStation(_cachedState?.station);
+    context.push(
+      '/device/${Uri.encodeComponent(sn)}/storage?tz=${Uri.encodeComponent(timezone)}',
+    );
   }
 
   Widget _flowArea(
     double pv,
     double load,
-    double batt,
-    double grid,
-    double soc,
+    double? batt,
+    double? grid,
+    double? soc,
     List<FlowEdge> flows,
   ) {
     final l10n = AppLocalizations.of(context)!;
     final pvW = pv.toStringAsFixed(0);
     final loadW = load.toStringAsFixed(0);
-    final gridW = grid.abs().toStringAsFixed(0);
-    final battW = batt.abs().toStringAsFixed(0);
+    final gridW = grid?.abs().toStringAsFixed(0) ?? '—';
+    final battW = batt?.abs().toStringAsFixed(0) ?? '—';
 
     return SizedBox(
       height: 400.h,
@@ -689,6 +888,7 @@ class _StationDetailPageState extends State<StationDetailPage>
               AppColors.orange,
               const Alignment(0, -0.75),
               true,
+              key: const ValueKey('station-energy-pv'),
               active: pv > 0,
             ),
             _energyNode(
@@ -707,16 +907,21 @@ class _StationDetailPageState extends State<StationDetailPage>
               Icons.battery_charging_full,
               AppColors.successLight,
               const Alignment(-0.75, 0),
-              active: batt.abs() > 0,
+              active: (batt ?? 0).abs() > 0,
             ),
             _energyNode(
-              l10n.grid,
+              (grid ?? 0) > 0
+                  ? l10n.gridInput
+                  : (grid ?? 0) < 0
+                      ? l10n.gridOutput
+                      : l10n.grid,
               gridW,
               Icons.electrical_services,
               AppColor.textSecondary(context),
               const Alignment(0.75, 0),
               true,
-              active: grid.abs() > 0,
+              key: const ValueKey('station-energy-grid-reading'),
+              active: (grid ?? 0).abs() > 0,
             ),
           ],
         ),
@@ -779,6 +984,7 @@ class _StationDetailPageState extends State<StationDetailPage>
     Color color,
     Alignment align,
     bool labelAbove, {
+    Key? key,
     bool active = false,
   }) {
     final labelWidget = Text(
@@ -853,6 +1059,7 @@ class _StationDetailPageState extends State<StationDetailPage>
     return Align(
       alignment: align,
       child: Column(
+        key: key,
         mainAxisSize: MainAxisSize.min,
         children: [
           if (labelAbove) labelWidget,
@@ -874,7 +1081,7 @@ class _StationDetailPageState extends State<StationDetailPage>
   Widget _energyNodeBatt(
     String label,
     String val,
-    double soc,
+    double? soc,
     IconData icon,
     Color color,
     Alignment align, {
@@ -918,14 +1125,20 @@ class _StationDetailPageState extends State<StationDetailPage>
                 children: [
                   Icon(icon, size: 15.sp, color: color),
                   SizedBox(width: 2.w),
-                  Text(
-                    '${soc.toStringAsFixed(0)}%',
-                    style: TextStyle(
-                      fontSize: 9.sp,
-                      fontWeight: FontWeight.w700,
-                      color: color,
+                  if (soc != null)
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          '${soc.toStringAsFixed(0)}%',
+                          style: TextStyle(
+                            fontSize: 9.sp,
+                            fontWeight: FontWeight.w700,
+                            color: color,
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
                 ],
               ),
               SizedBox(height: 1.h),
@@ -1162,7 +1375,9 @@ class _StationDetailPageState extends State<StationDetailPage>
                 Text(
                   label,
                   style: TextStyle(
-                      fontSize: 10.sp, color: AppColor.textHint(context),),
+                    fontSize: 10.sp,
+                    color: AppColor.textHint(context),
+                  ),
                 ),
               ],
             ),

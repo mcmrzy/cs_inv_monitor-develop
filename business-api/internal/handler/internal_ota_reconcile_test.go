@@ -7,6 +7,15 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestCVTERequiresTaskReceipt(t *testing.T) {
+	now := time.Now()
+	for _, target := range []string{"1.1.9-1.1.18-cvte6p", "1.0.8-cvte2", "1.2.3-cvte3", "5.1.29-cvte12"} {
+		for _, report := range []string{"", "1.1.9", "1.1.10", target} {
+			assert.Empty(t, decideReconcileResult(report, target, "1.1.9", now.Add(-8*time.Minute), now))
+		}
+	}
+}
+
 // reconcile 的"版本变化"判定依赖升级前基线。回归用例覆盖一个真实事故：
 // 基线若在 devices upsert 之后读取，oldVersion 会等于 reported，第二条分支
 // 恒为假，设备实际升级成功却落到超时分支被误判 failed（后台显示失败、设备

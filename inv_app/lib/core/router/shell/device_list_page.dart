@@ -186,11 +186,16 @@ class _DeviceListPageState extends State<DeviceListPage> {
 /// 设备控制页路由包装器（保持路由表引用稳定）。
 class DeviceControlPageWrapper extends StatelessWidget {
   final String deviceSN;
+  final bool showEnergyPlan;
 
-  const DeviceControlPageWrapper({super.key, required this.deviceSN});
+  const DeviceControlPageWrapper({
+    super.key,
+    required this.deviceSN,
+    this.showEnergyPlan = false,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return DeviceControlPage(deviceSN: deviceSN);
+    return DeviceControlPage(deviceSN: deviceSN, showEnergyPlan: showEnergyPlan);
   }
 }

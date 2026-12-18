@@ -631,6 +631,16 @@ func (r *RBACMiddleware) buildPermissionCode(path, method, resource string) stri
 }
 
 func actionForRequest(method, path string) string {
+	const deviceBySN = "/api/v1/devices/by-sn/"
+	if tail, ok := strings.CutPrefix(path, deviceBySN); ok {
+		sn, endpoint, found := strings.Cut(tail, "/")
+		if found && sn != "" && ((method == http.MethodPut && endpoint == "energy-schedule") ||
+			(method == http.MethodPost && endpoint == "control-overrides") ||
+			(method == http.MethodDelete && strings.HasPrefix(endpoint, "control-overrides/") &&
+				strings.Count(endpoint, "/") == 1)) {
+			return "control"
+		}
+	}
 	if method == http.MethodPost {
 		switch path {
 		case "/api/v1/devices/batch/control",

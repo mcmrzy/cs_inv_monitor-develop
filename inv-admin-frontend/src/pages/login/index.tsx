@@ -11,6 +11,7 @@ import { selectDefaultRoute } from '@/router/routeAccess'
 import countriesList from '../../utils/continentsData'
 import { toEnglishCountryName } from '../../utils/countryEnNames'
 import SliderCaptchaModal from '@/components/SliderCaptcha/SliderCaptchaModal'
+import './login.css'
 import { markProfileSetupPending } from '@/utils/onboarding'
 
 // Maps the backend user object (snake_case is_system_admin) to the frontend User type.
@@ -543,27 +544,25 @@ const LoginPage: React.FC = () => {
   }
 
   return (
-    <div style={{
-      minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center',
+    <div className="login-page" style={{
       backgroundImage: `url(${bgImage}), linear-gradient(135deg, #1a1f36 0%, #2d3561 100%)`,
       backgroundSize: 'cover', backgroundPosition: 'center', backgroundRepeat: 'no-repeat',
-      padding: '40px 20px', position: 'relative',
+
     }}>
       {/* Light overlay for readability */}
       <div style={{ position: 'absolute', inset: 0, background: 'rgba(15, 23, 42, 0.3)' }} />
 
       {/* Frosted glass card */}
-      <div style={{
-        position: 'relative', zIndex: 1, width: '100%', maxWidth: 1060,
-        borderRadius: 24, overflow: 'hidden',
+      <div className="login-panel" style={{
+        position: 'relative', zIndex: 1, width: '100%', overflow: 'hidden',
         background: 'rgba(255, 255, 255, 0.12)',
         border: '1px solid rgba(255, 255, 255, 0.2)',
         boxShadow: '0 8px 48px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.15)',
-        display: 'flex', minHeight: '78vh',
+        display: 'flex',
       }}>
         {/* Left - Brand */}
-        <div style={{
-          flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'flex-start',
+        <div className="login-brand" style={{
+          flex: 1, flexDirection: 'column', justifyContent: 'flex-start',
           padding: '60px 48px 48px', position: 'relative',
           background: 'rgba(255, 255, 255, 0.06)',
           backdropFilter: 'blur(32px) saturate(1.3)',
@@ -600,23 +599,23 @@ const LoginPage: React.FC = () => {
         </div>
 
         {/* Right - Form */}
-        <div style={{
-          width: 460, display: 'flex', flexDirection: 'column',
-          background: 'rgba(255, 255, 255, 0.75)',
+        <div className="login-form-panel" style={{
+          display: 'flex', flexDirection: 'column',
           backdropFilter: 'blur(20px)',
           WebkitBackdropFilter: 'blur(20px)',
         }}>
           {/* Top bar with language switcher */}
-          <div style={{ display: 'flex', justifyContent: 'flex-end', padding: '16px 24px' }}>
-            <Dropdown menu={langMenu} placement="bottomRight">
+          <div className="login-tools">
+            <img className="login-mobile-logo" src="/csergylogo.png" alt={t.brand} />
+            <Dropdown menu={langMenu} trigger={['click']} placement="bottomRight">
               <Button type="text" icon={<GlobalOutlined style={{ fontSize: 18 }} />} style={{ color: '#64748b', fontSize: 15, height: 40, padding: '0 14px' }}>
                 {lang === 'zh' ? 'English' : '中文'}
               </Button>
             </Dropdown>
           </div>
 
-          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '0 36px 40px' }}>
-            <div style={{ width: '100%', maxWidth: 360, animation: 'fadeInUp 0.4s ease-out' }}>
+          <div className="login-content">
+            <div style={{ width: '100%', minWidth: 0, maxWidth: 360, animation: 'fadeInUp 0.4s ease-out' }}>
               {/* Header：随视图切换（登录 / 创建账号 / 重置密码） */}
               <div style={{ marginBottom: 24 }}>
                 <div style={{ fontSize: 30, fontWeight: 700, color: '#0f172a', marginBottom: 6 }}>
@@ -635,9 +634,9 @@ const LoginPage: React.FC = () => {
 
               {/* Tab switcher（注册/重置视图隐藏） */}
               {(activeTab === 'login' || activeTab === 'loginByCode') && (
-              <div style={{ display: 'flex', background: '#f1f5f9', borderRadius: 10, padding: 3, marginBottom: 24 }}>
+              <div className="login-tabs" style={{ display: 'flex', background: '#f1f5f9', borderRadius: 10, padding: 3, marginBottom: 24 }}>
                 {([['login', t.login], ['loginByCode', t.loginByCode]] as const).map(([tab, label]) => (
-                  <button key={tab} onClick={() => { setActiveTab(tab as ActiveTab); setCountdown(0); setError(null) }} style={{
+                  <button type="button" aria-pressed={activeTab === tab} key={tab} onClick={() => { setActiveTab(tab as ActiveTab); setCountdown(0); setError(null) }} style={{
                     flex: 1, padding: '10px 0', border: 'none', borderRadius: 8, cursor: 'pointer',
                     fontSize: 14, fontWeight: 500, transition: 'all 0.2s ease',
                     background: activeTab === tab ? '#fff' : 'transparent',
@@ -652,13 +651,13 @@ const LoginPage: React.FC = () => {
               {activeTab === 'login' && (
                 <Form form={loginForm} name="login" onFinish={onLogin} size="large" initialValues={{ remember: true }}>
                   <Form.Item name="account" rules={[{ required: true, message: lang === 'zh' ? '请输入手机号或邮箱' : 'Phone or email required' }]}>
-                    <Input prefix={<UserOutlined style={{ color: '#94a3b8' }} />} placeholder={t.account} style={inputStyle} />
+                    <Input autoComplete="username" autoCapitalize="none" autoCorrect="off" enterKeyHint="next" prefix={<UserOutlined style={{ color: '#94a3b8' }} />} placeholder={t.account} style={inputStyle} />
                   </Form.Item>
                   <Form.Item name="password" rules={[{ required: true, message: lang === 'zh' ? '请输入密码' : 'Password required' }]}>
-                    <Input.Password prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.password} style={inputStyle} />
+                    <Input.Password autoComplete="current-password" enterKeyHint="go" prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.password} style={inputStyle} />
                   </Form.Item>
                   <Form.Item>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div className="login-options">
                       <Form.Item name="remember" valuePropName="checked" noStyle><Checkbox>{t.remember}</Checkbox></Form.Item>
                       <a onClick={() => { setActiveTab('reset'); setCountdown(0); setError(null) }} style={{ color: '#1677ff', fontSize: 16, fontWeight: 500 }}>{t.forgot}</a>
                     </div>
@@ -689,12 +688,12 @@ const LoginPage: React.FC = () => {
                   {codeChannel === 'phone' ? (
                     <Form form={phoneCodeForm} name="phoneCodeLogin" onFinish={onPhoneCodeLogin} size="large">
                       <Form.Item name="phone" rules={[{ required: true, message: lang === 'zh' ? '请输入手机号' : 'Phone required' }, { pattern: /^1[3-9]\d{9}$/, message: t.errPhoneFormat }]}>
-                        <Input ref={bindLiveInput('phone')} name="phone" autoComplete="tel" prefix={<PhoneOutlined style={{ color: '#94a3b8' }} />} placeholder={t.phone} style={inputStyle} />
+                        <Input ref={bindLiveInput('phone')} name="phone" autoComplete="tel" inputMode="tel" prefix={<PhoneOutlined style={{ color: '#94a3b8' }} />} placeholder={t.phone} style={inputStyle} />
                       </Form.Item>
                       <Form.Item>
                         <Space.Compact style={{ width: '100%' }}>
                           <Form.Item name="code" noStyle rules={[{ required: true, message: lang === 'zh' ? '请输入验证码' : 'Code required' }]}>
-                            <Input prefix={<SafetyOutlined style={{ color: '#94a3b8' }} />} placeholder={t.code} style={{ ...inputStyle, borderRadius: '10px 0 0 10px' }} />
+                            <Input prefix={<SafetyOutlined style={{ color: '#94a3b8' }} />} autoComplete="one-time-code" inputMode="numeric" placeholder={t.code} style={{ ...inputStyle, borderRadius: '10px 0 0 10px' }} />
                           </Form.Item>
                           <CodeButton field="phone" type="login" form={phoneCodeForm} channel="phone" />
                         </Space.Compact>
@@ -706,12 +705,12 @@ const LoginPage: React.FC = () => {
                   ) : (
                     <Form form={emailCodeForm} name="emailCodeLogin" onFinish={onEmailCodeLogin} size="large">
                       <Form.Item name="email" rules={[{ required: true, message: lang === 'zh' ? '请输入邮箱' : 'Email required' }, { type: 'email', message: t.errEmailFormat }]}>
-                        <Input ref={bindLiveInput('email')} name="email" autoComplete="email" prefix={<MailOutlined style={{ color: '#94a3b8' }} />} placeholder={t.email} style={inputStyle} />
+                        <Input ref={bindLiveInput('email')} name="email" autoComplete="email" inputMode="email" autoCapitalize="none" prefix={<MailOutlined style={{ color: '#94a3b8' }} />} placeholder={t.email} style={inputStyle} />
                       </Form.Item>
                       <Form.Item>
                         <Space.Compact style={{ width: '100%' }}>
                           <Form.Item name="code" noStyle rules={[{ required: true, message: lang === 'zh' ? '请输入验证码' : 'Code required' }]}>
-                            <Input prefix={<MailOutlined style={{ color: '#94a3b8' }} />} placeholder={t.code} style={{ ...inputStyle, borderRadius: '10px 0 0 10px' }} />
+                            <Input prefix={<MailOutlined style={{ color: '#94a3b8' }} />} autoComplete="one-time-code" inputMode="numeric" placeholder={t.code} style={{ ...inputStyle, borderRadius: '10px 0 0 10px' }} />
                           </Form.Item>
                           <CodeButton field="email" type="login" form={emailCodeForm} channel="email" />
                         </Space.Compact>
@@ -762,14 +761,14 @@ const LoginPage: React.FC = () => {
                         { required: true, message: lang === 'zh' ? '请输入手机号' : 'Phone required' },
                         { pattern: /^1[3-9]\d{9}$/, message: t.errPhoneFormat }
                       ]}>
-                        <Input ref={bindLiveInput('phone')} name="phone" autoComplete="tel" prefix={<PhoneOutlined style={{ color: '#94a3b8' }} />} placeholder={t.phone} style={inputStyle} />
+                        <Input ref={bindLiveInput('phone')} name="phone" autoComplete="tel" inputMode="tel" prefix={<PhoneOutlined style={{ color: '#94a3b8' }} />} placeholder={t.phone} style={inputStyle} />
                       </Form.Item>
                       <Form.Item>
                         <Space.Compact style={{ width: '100%' }}>
                           <Form.Item name="code" noStyle rules={[
                             { required: true, message: lang === 'zh' ? '请输入验证码' : 'Code required' }
                           ]}>
-                            <Input prefix={<SafetyOutlined style={{ color: '#94a3b8' }} />} placeholder={t.code} style={{ ...inputStyle, borderRadius: '10px 0 0 10px' }} />
+                            <Input prefix={<SafetyOutlined style={{ color: '#94a3b8' }} />} autoComplete="one-time-code" inputMode="numeric" placeholder={t.code} style={{ ...inputStyle, borderRadius: '10px 0 0 10px' }} />
                           </Form.Item>
                           <CodeButton field="phone" type="register" form={phoneRegisterForm} channel="phone" />
                         </Space.Compact>
@@ -779,7 +778,7 @@ const LoginPage: React.FC = () => {
                         { min: 6, message: t.errPwdMin },
                         { pattern: /^(?=.*[a-zA-Z])(?=.*\d).+$/, message: t.errPwdMin }
                       ]}>
-                        <Input.Password prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.password} style={inputStyle} />
+                        <Input.Password autoComplete="new-password" prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.password} style={inputStyle} />
                       </Form.Item>
                       <Form.Item name="confirm_password" dependencies={['password']}
                         rules={[
@@ -789,7 +788,7 @@ const LoginPage: React.FC = () => {
                             return Promise.reject(new Error(t.errPwdMismatch))
                           }})
                         ]}>
-                        <Input.Password prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.confirmPassword} style={inputStyle} />
+                        <Input.Password autoComplete="new-password" prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.confirmPassword} style={inputStyle} />
                       </Form.Item>
                       <Button type="primary" htmlType="submit" loading={loading} block style={{ height: 50, borderRadius: 10, fontSize: 16, fontWeight: 600, background: 'linear-gradient(135deg, #0D47A1 0%, #1677ff 100%)', border: 'none', boxShadow: '0 2px 8px rgba(22,119,255,0.25)' }}>
                         {t.submitRegister}
@@ -806,14 +805,14 @@ const LoginPage: React.FC = () => {
                         { required: true, message: lang === 'zh' ? '请输入邮箱' : 'Email required' },
                         { type: 'email', message: t.errEmailFormat }
                       ]}>
-                        <Input ref={bindLiveInput('email')} name="email" autoComplete="email" prefix={<MailOutlined style={{ color: '#94a3b8' }} />} placeholder={t.email} style={inputStyle} />
+                        <Input ref={bindLiveInput('email')} name="email" autoComplete="email" inputMode="email" autoCapitalize="none" prefix={<MailOutlined style={{ color: '#94a3b8' }} />} placeholder={t.email} style={inputStyle} />
                       </Form.Item>
                       <Form.Item>
                         <Space.Compact style={{ width: '100%' }}>
                           <Form.Item name="code" noStyle rules={[
                             { required: true, message: lang === 'zh' ? '请输入验证码' : 'Code required' }
                           ]}>
-                            <Input prefix={<MailOutlined style={{ color: '#94a3b8' }} />} placeholder={t.code} style={{ ...inputStyle, borderRadius: '10px 0 0 10px' }} />
+                            <Input prefix={<MailOutlined style={{ color: '#94a3b8' }} />} autoComplete="one-time-code" inputMode="numeric" placeholder={t.code} style={{ ...inputStyle, borderRadius: '10px 0 0 10px' }} />
                           </Form.Item>
                           <CodeButton field="email" type="register" form={registerForm} channel="email" />
                         </Space.Compact>
@@ -823,7 +822,7 @@ const LoginPage: React.FC = () => {
                         { min: 6, message: t.errPwdMin },
                         { pattern: /^(?=.*[a-zA-Z])(?=.*\d).+$/, message: t.errPwdMin }
                       ]}>
-                        <Input.Password prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.password} style={inputStyle} />
+                        <Input.Password autoComplete="new-password" prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.password} style={inputStyle} />
                       </Form.Item>
                       <Form.Item name="confirm_password" dependencies={['password']}
                         rules={[
@@ -833,7 +832,7 @@ const LoginPage: React.FC = () => {
                             return Promise.reject(new Error(t.errPwdMismatch))
                           }})
                         ]}>
-                        <Input.Password prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.confirmPassword} style={inputStyle} />
+                        <Input.Password autoComplete="new-password" prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.confirmPassword} style={inputStyle} />
                       </Form.Item>
                       <Button type="primary" htmlType="submit" loading={loading} block style={{ height: 50, borderRadius: 10, fontSize: 16, fontWeight: 600, background: 'linear-gradient(135deg, #0D47A1 0%, #1677ff 100%)', border: 'none', boxShadow: '0 2px 8px rgba(22,119,255,0.25)' }}>
                         {t.submitRegister}
@@ -866,22 +865,22 @@ const LoginPage: React.FC = () => {
                   {resetChannel === 'email' ? (
                     <Form form={resetForm} name="reset" onFinish={onResetPassword} size="large">
                       <Form.Item name="email" rules={[{ required: true, message: lang === 'zh' ? '请输入邮箱' : 'Email required' }, { type: 'email', message: t.errEmailFormat }]}>
-                        <Input ref={bindLiveInput('email')} name="email" autoComplete="email" prefix={<MailOutlined style={{ color: '#94a3b8' }} />} placeholder={t.emailPlaceholder} style={inputStyle} />
+                        <Input ref={bindLiveInput('email')} name="email" autoComplete="email" inputMode="email" autoCapitalize="none" prefix={<MailOutlined style={{ color: '#94a3b8' }} />} placeholder={t.emailPlaceholder} style={inputStyle} />
                       </Form.Item>
                       <Form.Item>
                         <Space.Compact style={{ width: '100%' }}>
                           <Form.Item name="code" noStyle rules={[{ required: true, message: lang === 'zh' ? '请输入验证码' : 'Code required' }]}>
-                            <Input prefix={<MailOutlined style={{ color: '#94a3b8' }} />} placeholder={t.code} style={{ ...inputStyle, borderRadius: '10px 0 0 10px' }} />
+                            <Input prefix={<MailOutlined style={{ color: '#94a3b8' }} />} autoComplete="one-time-code" inputMode="numeric" placeholder={t.code} style={{ ...inputStyle, borderRadius: '10px 0 0 10px' }} />
                           </Form.Item>
                           <CodeButton field="email" type="reset" form={resetForm} channel="email" />
                         </Space.Compact>
                       </Form.Item>
                       <Form.Item name="new_password" rules={[{ required: true, message: lang === 'zh' ? '请输入新密码' : 'New password required' }, { min: 6, message: t.errPwdMin }, { pattern: /^(?=.*[a-zA-Z])(?=.*\d).+$/, message: t.errPwdMin }]}>
-                        <Input.Password prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.newPassword} style={inputStyle} />
+                        <Input.Password autoComplete="new-password" prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.newPassword} style={inputStyle} />
                       </Form.Item>
                       <Form.Item name="confirm_new_password" dependencies={['new_password']}
                         rules={[{ required: true, message: lang === 'zh' ? '请确认新密码' : 'Confirm new password' }, ({ getFieldValue }) => ({ validator(_, value) { if (!value || getFieldValue('new_password') === value) return Promise.resolve(); return Promise.reject(new Error(t.errPwdMismatch)) } })]}>
-                        <Input.Password prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.confirmNewPwd} style={inputStyle} />
+                        <Input.Password autoComplete="new-password" prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.confirmNewPwd} style={inputStyle} />
                       </Form.Item>
                       <Button type="primary" htmlType="submit" loading={loading} block style={{ height: 50, borderRadius: 10, fontSize: 16, fontWeight: 600, background: 'linear-gradient(135deg, #0D47A1 0%, #1677ff 100%)', border: 'none', boxShadow: '0 2px 8px rgba(22,119,255,0.25)' }}>
                         {t.submitReset}
@@ -893,22 +892,22 @@ const LoginPage: React.FC = () => {
                   ) : (
                     <Form form={phoneResetForm} name="phoneReset" onFinish={onPhoneResetPassword} size="large">
                       <Form.Item name="phone" rules={[{ required: true, message: lang === 'zh' ? '请输入手机号' : 'Phone required' }, { pattern: /^1[3-9]\d{9}$/, message: t.errPhoneFormat }]}>
-                        <Input ref={bindLiveInput('phone')} name="phone" autoComplete="tel" prefix={<PhoneOutlined style={{ color: '#94a3b8' }} />} placeholder={t.phone} style={inputStyle} />
+                        <Input ref={bindLiveInput('phone')} name="phone" autoComplete="tel" inputMode="tel" prefix={<PhoneOutlined style={{ color: '#94a3b8' }} />} placeholder={t.phone} style={inputStyle} />
                       </Form.Item>
                       <Form.Item>
                         <Space.Compact style={{ width: '100%' }}>
                           <Form.Item name="code" noStyle rules={[{ required: true, message: lang === 'zh' ? '请输入验证码' : 'Code required' }]}>
-                            <Input prefix={<SafetyOutlined style={{ color: '#94a3b8' }} />} placeholder={t.code} style={{ ...inputStyle, borderRadius: '10px 0 0 10px' }} />
+                            <Input prefix={<SafetyOutlined style={{ color: '#94a3b8' }} />} autoComplete="one-time-code" inputMode="numeric" placeholder={t.code} style={{ ...inputStyle, borderRadius: '10px 0 0 10px' }} />
                           </Form.Item>
                           <CodeButton field="phone" type="reset" form={phoneResetForm} channel="phone" />
                         </Space.Compact>
                       </Form.Item>
                       <Form.Item name="new_password" rules={[{ required: true, message: lang === 'zh' ? '请输入新密码' : 'New password required' }, { min: 6, message: t.errPwdMin }, { pattern: /^(?=.*[a-zA-Z])(?=.*\d).+$/, message: t.errPwdMin }]}>
-                        <Input.Password prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.newPassword} style={inputStyle} />
+                        <Input.Password autoComplete="new-password" prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.newPassword} style={inputStyle} />
                       </Form.Item>
                       <Form.Item name="confirm_new_password" dependencies={['new_password']}
                         rules={[{ required: true, message: lang === 'zh' ? '请确认新密码' : 'Confirm new password' }, ({ getFieldValue }) => ({ validator(_, value) { if (!value || getFieldValue('new_password') === value) return Promise.resolve(); return Promise.reject(new Error(t.errPwdMismatch)) } })]}>
-                        <Input.Password prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.confirmNewPwd} style={inputStyle} />
+                        <Input.Password autoComplete="new-password" prefix={<LockOutlined style={{ color: '#94a3b8' }} />} placeholder={t.confirmNewPwd} style={inputStyle} />
                       </Form.Item>
                       <Button type="primary" htmlType="submit" loading={loading} block style={{ height: 50, borderRadius: 10, fontSize: 16, fontWeight: 600, background: 'linear-gradient(135deg, #0D47A1 0%, #1677ff 100%)', border: 'none', boxShadow: '0 2px 8px rgba(22,119,255,0.25)' }}>
                         {t.submitReset}

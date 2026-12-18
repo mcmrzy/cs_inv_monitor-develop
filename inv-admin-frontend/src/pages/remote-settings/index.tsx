@@ -12,7 +12,7 @@ import DeviceSelector from './components/DeviceSelector'
 import SettingsHome from './components/SettingsHome'
 import AdvancedPanel from './components/AdvancedPanel'
 import { useDeviceConfig } from './hooks/useDeviceConfig'
-import { commandRecordPresentation } from './types'
+import { commandRecordPresentation, commandStage } from './types'
 import { getDeviceControlContext } from './controlContract'
 import { formatInTimezone } from '@/utils/timezone'
 import useTimezoneStore from '@/stores/timezoneStore'
@@ -86,8 +86,11 @@ type SettingsWorkspaceProps = { sn: string; linked: boolean; device: NonNullable
 
 const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({ sn, linked, device }) => {
   const { t } = useTranslation()
-  const cfg = useDeviceConfig(sn, device.online && !device.modelMismatch)
-  const powerLabel = t(cfg.powerCommand ? `commands.${cfg.powerCommand}` : 'remote.powerStateUnknown')
+  const cfg = useDeviceConfig(sn, device.online && !device.modelMismatch, device.modbus)
+  let powerLabel = t('remote.powerControl')
+  if (cfg.showPower) {
+    powerLabel = t(cfg.powerCommand ? `commands.${cfg.powerCommand}` : 'remote.powerStateUnknown')
+  }
   const { timezone } = useTimezoneStore()
   const [view, setView] = useState<View>({ name: 'home' })
 
@@ -102,7 +105,10 @@ const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({ sn, linked, devic
           <Button onClick={cfg.readCurrent} loading={cfg.reading} disabled={!cfg.canRead}>
             {t('remote.readCurrent')}
           </Button>
-          {cfg.showPower && (
+          {device.modbus && (cfg.canProbe || cfg.probing) && (
+            <Button onClick={cfg.probe} loading={cfg.probing}>{t('remote.probe')}</Button>
+          )}
+          {(device.modbus || cfg.showPower) && (
             <Button
               aria-label={powerLabel}
               type={cfg.powerCommand === 'ac_on' ? 'primary' : 'default'}
@@ -118,6 +124,14 @@ const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({ sn, linked, devic
         </Flex>
         {cfg.controlState?.reported_at && (
           <Text type="secondary">{t('remote.lastReportedAt')} · {formatInTimezone(cfg.controlState.reported_at, timezone, 'YYYY-MM-DD HH:mm:ss')}</Text>
+        )}
+        {device.online && !device.modelMismatch && cfg.powerDisabledReason && (
+          <Alert style={{ marginTop: 8 }} type="info" showIcon message={device.modbus && cfg.powerDisabledReason === 'protocol_unsupported'
+            ? t(device.reported ? 'remote.powerUnconfirmed' : 'remote.inverterUnidentified')
+            : t('dev.disabled.' + cfg.powerDisabledReason)} />
+        )}
+        {device.online && device.modbus && !cfg.powerDisabledReason && !device.modelMismatch && cfg.capabilitiesLoaded && !cfg.capabilitiesError && !cfg.showPower && (
+          <Alert style={{ marginTop: 8 }} type="info" showIcon message={t('remote.powerCapabilityMissing')} />
         )}
         {device.modelMismatch
           ? <Alert style={{ marginTop: 8 }} showIcon type="warning" message={t('remote.modelMismatch')} />
@@ -149,7 +163,7 @@ const SettingsWorkspace: React.FC<SettingsWorkspaceProps> = ({ sn, linked, devic
                 <Flex vertical gap={4} style={{ width: '100%' }}>
                   <Flex gap={8} justify="space-between" wrap="wrap">
                     <Text>{['ac_on', 'ac_off'].includes(command) ? t(`commands.${command}`) : cfg.fieldLabel(command)}</Text>
-                    <Tag color={presentation.color}>{presentation.label_zh}</Tag>
+                    <Tag color={presentation.color}>{t('dev.result.' + commandStage(record))}</Tag>
                   </Flex>
                   {target !== undefined && (
                     <Text type="secondary">{t('remote.targetValue')} · {valueText}</Text>

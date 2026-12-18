@@ -225,7 +225,7 @@ func (h *WSHandler) DeviceRealtime(c *gin.Context) {
 // @Description Real-time pipeline health status updates via SSE
 // @Tags System Health
 // @Router /api/v1/system/pipeline-health/stream [get]
-func PipelineHealthSSE(rdb *redis.Client) gin.HandlerFunc {
+func (h *PipelineHealthHandler) PipelineHealthSSE() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// Set SSE headers
 		c.Header("Content-Type", "text/event-stream")
@@ -258,8 +258,8 @@ func PipelineHealthSSE(rdb *redis.Client) gin.HandlerFunc {
 				return
 			case <-ticker.C:
 				// Fetch aggregated health data
-				healthData := fetchPipelineHealthData(ctx, rdb)
-				
+				healthData := h.fetchPipelineHealthData(ctx)
+
 				// Convert to JSON
 				dataJSON, err := json.Marshal(healthData)
 				if err != nil {
@@ -277,7 +277,8 @@ func PipelineHealthSSE(rdb *redis.Client) gin.HandlerFunc {
 }
 
 // fetchPipelineHealthData aggregates health data from Redis
-func fetchPipelineHealthData(ctx context.Context, rdb *redis.Client) map[string]interface{} {
+func (h *PipelineHealthHandler) fetchPipelineHealthData(ctx context.Context) map[string]interface{} {
+	rdb := h.rdb
 	data := map[string]interface{}{
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
 	}
@@ -313,35 +314,14 @@ func fetchPipelineHealthData(ctx context.Context, rdb *redis.Client) map[string]
 	data["service_status"] = healthStatus
 	data["overall_status"] = overallStatus
 
-	// Get DLQ counts
-	dlqCounts := make(map[string]int64)
-	totalDLQ := int64(0)
-	for _, service := range services {
-		key := fmt.Sprintf("kafka:dlq:%s", service)
-		count, err := rdb.LLen(ctx, key).Result()
-		if err == nil {
-			dlqCounts[service] = count
-			totalDLQ += count
-		}
+	if snapshot, err := h.snapshot(ctx); err == nil {
+		data["dlq_pending"] = snapshot.DLQPending
+		data["dlq_total"] = snapshot.DLQPending
+		data["online_devices"] = snapshot.OnlineDeviceCount
+		data["online_device_count"] = snapshot.OnlineDeviceCount
+		data["total_devices"] = snapshot.TotalDeviceCount
+		data["message_rate"] = snapshot.MessageRate
+		data["kafka_lag"] = snapshot.KafkaLag
 	}
-	data["dlq_pending"] = dlqCounts
-	data["dlq_total"] = totalDLQ
-
-	// Get online device count (from heartbeat keys)
-	onlineCount := 0
-	cursor := uint64(0)
-	for {
-		keys, nextCursor, err := rdb.Scan(ctx, cursor, "device:heartbeat:*", 100).Result()
-		if err != nil {
-			break
-		}
-		onlineCount += len(keys)
-		cursor = nextCursor
-		if cursor == 0 {
-			break
-		}
-	}
-	data["online_device_count"] = onlineCount
-
 	return data
 }

@@ -18,6 +18,7 @@ import (
 
 // PreparedCommand 校验通过后的预编译命令
 type PreparedCommand struct {
+	Queued    bool // Set only after Redis confirms the offline enqueue.
 	TaskID    string
 	Command   string
 	Params    map[string]interface{}
@@ -48,7 +49,7 @@ func (s *DeviceService) getCommandCapability(ctx context.Context, sn, commandCod
 func commandInvolvesCurrent(commandCode string, params map[string]interface{}) (charge, discharge bool) {
 	// 基于命令码判断
 	lowerCmd := strings.ToLower(commandCode)
-	if strings.Contains(lowerCmd, "charge") {
+	if strings.Contains(lowerCmd, "charge") && !strings.Contains(lowerCmd, "discharge") {
 		charge = true
 	}
 	if strings.Contains(lowerCmd, "discharge") {
@@ -101,6 +102,10 @@ func (s *DeviceService) ValidateAndPrepareCommand(ctx context.Context, userID in
 		}
 	}
 
+	if err := s.checkControllerCommand(ctx, sn, commandCode); err != nil {
+		return nil, err
+	}
+
 	// ── 步骤2: 型号/固件是否支持命令（fail-closed：未知命令默认拒绝） ──
 	found, enabled, err := s.modelRepo.CommandCapability(ctx, sn, commandCode)
 	if err != nil {
@@ -119,6 +124,14 @@ func (s *DeviceService) ValidateAndPrepareCommand(ctx context.Context, userID in
 	caps, err := s.getCommandCapability(ctx, sn, commandCode)
 	if err != nil {
 		return nil, NewCommandError(ErrUnsupportedCommand, err.Error(), 400)
+	}
+
+	assigned, reported, firmware, identityErr := s.modelRepo.ControlIdentity(ctx, sn)
+	if identityErr != nil {
+		return nil, NewCommandError(ErrUnsupportedCommand, "无法确认设备型号和固件", 503)
+	}
+	if reason := commandCompatibility(*caps, assigned, reported, firmware); reason != "" {
+		return nil, NewCommandError(ErrUnsupportedCommand, reason, 400)
 	}
 
 	// ── 步骤3: 参数类型、单位、缩放、静态范围、枚举 ──
@@ -201,6 +214,9 @@ func (s *DeviceService) checkDynamicLimits(ctx context.Context, sn, commandCode 
 			return nil // 无限制信息，不阻塞
 		}
 		requestedCurrent, ok := extractCurrentFromParams(params, true)
+		if !ok && (commandCode == "set_max_charge_current" || commandCode == "set_ac_charge_current") {
+			requestedCurrent, ok = currentNumber(params["value"])
+		}
 		if ok && requestedCurrent > effectiveLimit {
 			return NewCommandError(ErrBMSLimitExceeded,
 				fmt.Sprintf("请求充电电流 %.1fA 超过有效限制 %.1fA（BMS CCL/温度降额）", requestedCurrent, effectiveLimit),
@@ -219,6 +235,9 @@ func (s *DeviceService) checkDynamicLimits(ctx context.Context, sn, commandCode 
 			return nil
 		}
 		requestedCurrent, ok := extractCurrentFromParams(params, false)
+		if !ok && commandCode == "set_max_discharge_current" {
+			requestedCurrent, ok = currentNumber(params["value"])
+		}
 		if ok && requestedCurrent > effectiveLimit {
 			return NewCommandError(ErrBMSLimitExceeded,
 				fmt.Sprintf("请求放电电流 %.1fA 超过有效限制 %.1fA（BMS DCL/温度降额）", requestedCurrent, effectiveLimit),
@@ -238,32 +257,63 @@ func extractCurrentFromParams(params map[string]interface{}, isCharge bool) (flo
 		keys = []string{"discharge_current", "max_discharge_current", "discharge_current_limit"}
 	}
 	for _, key := range keys {
-		if v, ok := params[key]; ok && v != nil {
-			switch n := v.(type) {
-			case float64:
-				return n, true
-			case int:
-				return float64(n), true
-			case int64:
-				return float64(n), true
-			}
+		if n, ok := currentNumber(params[key]); ok {
+			return n, true
 		}
 	}
 	return 0, false
 }
 
+func currentNumber(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
 // SendPreparedCommand 发送已校验通过的预编译命令
 // 这是对 SendCommand 的补充，跳过校验步骤直接发送
 func (s *DeviceService) SendPreparedCommand(ctx context.Context, sn string, prepared *PreparedCommand) (string, error) {
+	return s.sendPreparedCommand(ctx, sn, prepared, time.Time{})
+}
+
+// Scheduled attempts carry the original deadline and never join the offline queue.
+func (s *DeviceService) sendPreparedCommand(ctx context.Context, sn string, prepared *PreparedCommand, deadline time.Time) (string, error) {
 	if s.deviceSrvURL == "" {
 		return "", fmt.Errorf("device server URL not configured")
 	}
 
+	if err := s.checkControllerCommand(ctx, sn, prepared.Command); err != nil {
+		return "", err
+	}
+
+	prepared.Queued = false
 	params := prepared.Params
 	cmdType := prepared.Command
 	taskID := prepared.TaskID
 	args := prepared.Args
 	hasV2Spec := prepared.HasV2Spec
+	modbusPower := prepared.Caps != nil && requiresModbusPower(*prepared.Caps)
+	validFor := 5 * time.Minute
+	if modbusPower || (prepared.Caps != nil && requiresModbusBatterySettings(*prepared.Caps)) {
+		validFor = 30 * time.Second
+	}
+	now := time.Now()
+	expires := now.Add(validFor)
+	if !deadline.IsZero() {
+		if !deadline.After(now) {
+			return "", context.DeadlineExceeded
+		}
+		if deadline.Before(expires) {
+			expires = deadline
+		}
+	}
 
 	// 1. 写入命令日志（status=pending）
 	paramsJSON, _ := json.Marshal(params)
@@ -275,16 +325,16 @@ func (s *DeviceService) SendPreparedCommand(ctx context.Context, sn string, prep
 
 	// 2. 构造命令体
 	cmdBody := map[string]interface{}{
-		"command": cmdType,
-		"params":  params,
-		"task_id": taskID,
+		"command":    cmdType,
+		"params":     params,
+		"task_id":    taskID,
+		"expires_at": expires.Unix(),
 	}
 	if hasV2Spec {
 		cmdBody["v"] = 1
 		cmdBody["t"] = time.Now().Unix()
 		cmdBody["cmd"] = cmdType
 		cmdBody["args"] = args
-		cmdBody["expires_at"] = time.Now().Add(5 * time.Minute).Unix()
 	}
 	body, err := json.Marshal(cmdBody)
 	if err != nil {
@@ -308,22 +358,15 @@ func (s *DeviceService) SendPreparedCommand(ctx context.Context, sn string, prep
 	if err != nil {
 		logger.Error("SendPreparedCommand HTTP call failed",
 			zap.String("sn", sn), zap.String("cmd", cmdType), zap.Error(err))
-		_ = s.repo.UpdateCommandLogStatus(ctx, taskID, "failed", "发送失败: "+err.Error())
-		return "", fmt.Errorf("send command to device server: %w", err)
+		return s.unconfirmedDelivery(ctx, taskID, "发送结果未知，请查询原任务，勿重复发送")
 	}
 	defer resp.Body.Close()
 
 	// 4. 设备离线时，存入 Redis 离线队列
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		_ = s.repo.UpdateCommandLogStatus(ctx, taskID, "queued", fmt.Sprintf("设备 %s 离线，命令已排队等待发送", sn))
-		if s.cache != nil {
-			queueKey := "device:cmd:queue:" + sn
-			_ = s.cache.RPush(ctx, queueKey, body).Err()
-			_ = s.cache.Expire(ctx, queueKey, 5*time.Minute).Err()
-			logger.Info("Command queued for offline device",
-				zap.String("sn", sn), zap.String("task_id", taskID))
-		}
-		return taskID, nil
+		id, queueErr := s.queueOfflineCommand(ctx, sn, taskID, cmdType, body, !deadline.IsZero() || (prepared.Caps != nil && requiresModbusBatterySettings(*prepared.Caps)))
+		prepared.Queued = queueErr == nil
+		return id, queueErr
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
@@ -338,7 +381,7 @@ func (s *DeviceService) SendPreparedCommand(ctx context.Context, sn string, prep
 	_ = s.repo.UpdateCommandLogStatus(ctx, taskID, "sent", "命令已发送")
 
 	// 5. 插入发送通知
-	if hasV2Spec && !strings.HasPrefix(cmdType, "query_") {
+	if deadline.IsZero() && hasV2Spec && !isACOutputCommand(cmdType) && !strings.HasPrefix(cmdType, "query_") {
 		_ = s.repo.SetDesiredControlState(ctx, sn, taskID, cmdType, params)
 	}
 	s.insertCmdNotification(ctx, sn, taskID, cmdType)

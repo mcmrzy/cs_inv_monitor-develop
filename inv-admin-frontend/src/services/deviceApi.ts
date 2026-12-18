@@ -1,4 +1,102 @@
 import api from './api'
+import type { ApiResponse } from '@/types'
+
+export type EnergyAction = 'ac_on' | 'ac_off' | 'ac_charge' | 'battery_discharge'
+
+export interface EnergyPeriod extends Record<string, unknown> {
+  id?: string
+  action?: string
+  mode?: string
+  start?: string
+  end?: string
+  days?: number[]
+  date?: string
+  enabled?: boolean
+  target_soc_pct?: number
+  reserve_soc_pct?: number
+  max_charge_kw?: number
+}
+
+export interface EnergyTariffBand {
+  start: string
+  end: string
+  price: number
+}
+
+export interface EnergySmartChargeSettings {
+  ready_by: string
+  grid_start: string
+  grid_end: string
+  minimum_soc_pct: number
+  max_charge_kw: number
+  automatic?: boolean
+}
+
+export interface EnergyScheduleSettings {
+  tariff?: { currency: string; bands: EnergyTariffBand[]; confirmed: boolean }
+  smart_charge?: EnergySmartChargeSettings
+  reserve_soc_pct?: number
+  battery_capacity_kwh?: number
+  pv_capacity_kw?: number
+}
+
+export interface EnergyScheduleUpdate {
+  timezone: string
+  enabled: boolean
+  periods: EnergyPeriod[]
+  settings?: EnergyScheduleSettings
+}
+
+export interface EnergySchedule extends EnergyScheduleUpdate {
+  next_action?: { at: string; action: EnergyAction; armed: boolean }
+  device_sn: string
+  revision: number
+  can_edit: boolean
+  capabilities: Array<{ action: EnergyAction; available: boolean; reason?: string }>
+}
+
+export interface EnergyAdvice {
+  forecast_today_kwh?: number
+  backup_hours?: number
+  night_soc_pct?: number
+  month_saving?: number
+  month_sample_hours?: number
+  generated_at: string
+  horizon_end: string
+  timezone: string
+  status: 'ready' | 'limited'
+  missing_inputs: string[]
+  notes?: string[]
+  ready_at?: string
+  ready_soc_pct?: number
+  suggestions: Array<{
+    action: EnergyAction
+    start_at: string
+    end_at: string
+    target_soc_pct?: number
+    reserve_soc_pct?: number
+    max_charge_kw?: number
+    reason_code: string
+  }>
+  estimated_saving?: number
+  currency?: string
+}
+
+export interface EnergyScheduleRun {
+  action: string
+  scheduled_at: string
+  status: string
+  reason?: string
+  task_id?: string
+}
+
+export interface ControlOverride {
+  id: number
+  domain: string
+  value: Record<string, unknown>
+  created_at: string
+  expires_at: string
+}
 
 /* ═══════════ 设备调试（Debug Session）类型 ═══════════ */
 
@@ -85,6 +183,9 @@ export interface DebugSamplesPage {
 
 export const deviceApi = {
   getDevices: (params: any) => api.get('/devices', { params, expectedDataShape: 'page' }),
+  getServiceDetail: (sn: string) => api.get(`/devices/by-sn/${encodeURIComponent(sn)}`, {
+    params: { include_service: true }, expectedDataShape: 'object',
+  }),
   getDeviceBySn: (sn: string) => api.get(`/devices/by-sn/${sn}`, { expectedDataShape: 'object' }),
   createDevice: (data: any) => api.post('/devices', data),
   bindDevice: (sn: string, pin: string, stationId?: number) =>
@@ -132,8 +233,11 @@ export const deviceApi = {
   }),
 
   // ── 能源计划 ──
-  getEnergySchedule: (sn: string) => api.get(`/devices/by-sn/${sn}/energy-schedule`, { expectedDataShape: 'object' }),
-  updateEnergySchedule: (sn: string, data: any) => api.put(`/devices/by-sn/${sn}/energy-schedule`, data),
+  getEnergySchedule: (sn: string) => api.get<ApiResponse<EnergySchedule>>(`/devices/by-sn/${encodeURIComponent(sn)}/energy-schedule`, { expectedDataShape: 'object' }),
+  updateEnergySchedule: (sn: string, data: EnergyScheduleUpdate, revision: number) =>
+    api.put<ApiResponse<EnergySchedule>>(`/devices/by-sn/${encodeURIComponent(sn)}/energy-schedule`, data, { headers: { 'If-Match': String(revision) } }),
+  getEnergyAdvice: (sn: string) => api.get<ApiResponse<EnergyAdvice>>(`/devices/by-sn/${encodeURIComponent(sn)}/energy-schedule/advice`, { expectedDataShape: 'object' }),
+  getEnergyScheduleRuns: (sn: string) => api.get<ApiResponse<EnergyScheduleRun[]>>(`/devices/by-sn/${encodeURIComponent(sn)}/energy-schedule/runs`, { expectedDataShape: 'array' }),
 
   // ── 电池配置 ──
   getBatteryProfiles: () => api.get('/battery-profiles', { expectedDataShape: 'array' }),
@@ -141,9 +245,11 @@ export const deviceApi = {
   updateBatteryConfig: (sn: string, data: any) => api.put(`/devices/by-sn/${sn}/battery-config`, data),
 
   // ── 控制覆盖 ──
-  getControlOverrides: (sn: string) => api.get(`/devices/by-sn/${sn}/control-overrides`, { expectedDataShape: 'array' }),
-  createControlOverride: (sn: string, data: any) => api.post(`/devices/by-sn/${sn}/control-overrides`, data),
-  deleteControlOverride: (sn: string, id: string) => api.delete(`/devices/by-sn/${sn}/control-overrides/${id}`),
+  getControlOverrides: (sn: string) => api.get<ApiResponse<ControlOverride[]>>(`/devices/by-sn/${encodeURIComponent(sn)}/control-overrides`, { expectedDataShape: 'array' }),
+  pauseEnergySchedule: (sn: string, expiresAt: string) => api.post(`/devices/by-sn/${encodeURIComponent(sn)}/control-overrides`, {
+    domain: 'schedule', value: { paused: true }, expires_at: expiresAt,
+  }),
+  deleteControlOverride: (sn: string, id: number) => api.delete(`/devices/by-sn/${encodeURIComponent(sn)}/control-overrides/${id}`),
 
   // ── 设备调试（Debug Session）──
   /** 查询当前调试会话：{ session, device_online, supported, interval_seconds } */

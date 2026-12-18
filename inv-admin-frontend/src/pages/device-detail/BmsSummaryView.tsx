@@ -44,7 +44,7 @@ export default function BmsSummaryView({ summary, loading = false, error, onRefr
   const b = (key: string) => t(`deviceDetail.bms.${key}`)
   const [now, setNow] = useState(Date.now)
   const [view, setView] = useState<View>('overview')
-  const [selected, setSelected] = useState(0)
+  const [selection, setSelected] = useState(0)
   // Fetching can fail or pause in a background tab; expiration must still mask the snapshot.
   useEffect(() => {
     const tick = () => setNow(Date.now())
@@ -57,9 +57,15 @@ export default function BmsSummaryView({ summary, loading = false, error, onRefr
   const live = availability === 'live'
   const v = summary.values
   const flags = summaryFlags(summary)
-  const cells = live ? summary.cells : Array<number | null>(16).fill(null)
+  const cells = live ? summary.cells : summary.cells.map(() => null)
+  const selected = selection < cells.length ? selection : 0
   const extremes = cellExtrema(cells)
-  const balance = live ? summaryWord(v.balance_status) : null
+  if (live && v.layout === 1 && extremes.count === 0) {
+    extremes.max = summaryNumber(v.max_cell_voltage)
+    extremes.min = summaryNumber(v.min_cell_voltage)
+    extremes.spread = summaryNumber(v.cell_delta_mv)
+  }
+  const balance = live && v.layout === 0 ? summaryWord(v.balance_status) : null
   const n = (key: keyof typeof v) => live ? summaryNumber(v[key]) : null
   const display = (value: number | null, precision = 0) => value === null ? '--' : value.toFixed(precision)
   const percentage = (key: 'soc' | 'soh') => {
@@ -79,15 +85,15 @@ export default function BmsSummaryView({ summary, loading = false, error, onRefr
   const operationLabel = flags.operations.value === null ? s('unknown') : flags.operations.active.map(bitName).join(' · ') || s('noState')
   const stateLabel = live ? b('bmsOnline') : s(availability)
   const chartOption = useMemo(() => {
-    const extent = cellExtrema(live ? summary.cells : Array(16).fill(null))
+    const extent = cellExtrema(live ? summary.cells : [])
     const spread = extent.spread ?? 0
     const padding = Math.max(5, Math.ceil(spread * .2))
-    const balanceWord = live ? summaryWord(summary.values.balance_status) : null
+    const balanceWord = live && summary.values.layout === 0 ? summaryWord(summary.values.balance_status) : null
     return {
       animation: false,
       grid: { top: 12, bottom: 28, left: 48, right: 10 },
       tooltip: { trigger: 'axis', valueFormatter: (value: unknown) => typeof value === 'number' ? `${value} mV` : '--' },
-      xAxis: { type: 'category', data: summary.cells.map((_, i) => i + 1), axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce3e6' } }, axisLabel: { interval: 0, fontSize: 10, color: '#5d7079' } },
+      xAxis: { type: 'category', data: summary.cells.map((_, i) => i + 1), axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce3e6' } }, axisLabel: { interval: summary.cells.length > 16 ? 1 : 0, fontSize: 10, color: '#5d7079' } },
       yAxis: { type: 'value', min: extent.min === null ? undefined : Math.max(0, extent.min - padding),
         max: extent.max === null ? undefined : extent.max + padding, axisLabel: { fontSize: 10, color: '#5d7079' }, splitLine: { lineStyle: { color: '#edf0f2' } } },
       series: [{ type: 'bar', barMaxWidth: 23, data: summary.cells.map((value, i) => ({ value,
@@ -99,18 +105,30 @@ export default function BmsSummaryView({ summary, loading = false, error, onRefr
   const exportSnapshot = () => {
     const url = URL.createObjectURL(new Blob([JSON.stringify({ availability, bms_summary: v }, null, 2)], { type: 'application/json' }))
     const anchor = document.createElement('a')
-    anchor.href = url; anchor.download = 'bms-cmd08-snapshot.json'; anchor.click()
+    anchor.href = url; anchor.download = v.layout === 1 ? 'bms-panel-snapshot.json' : 'bms-cmd08-snapshot.json'; anchor.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 1_000)
   }
   const temperature = <section className="cmd08-temperatures">
     <Heading title={b('temperatures')} />
-    <div className="cmd08-three"><Metric label="MOS" value={display(n('mos_temp'), 1)} unit="°C" />
+    {v.layout === 0 && <><div className="cmd08-three"><Metric label="MOS" value={display(n('mos_temp'), 1)} unit="°C" />
       <Metric label="PCB" value={display(n('pcb_temp'), 1)} unit="°C" />
       <Metric label={b('tempEnv')} value={display(n('env_temp'), 1)} unit="°C" /></div>
     {['T1', 'T2', 'T3', 'T4'].map((label, i) => <div className="cmd08-unavailable" key={label}><span>{label}</span><span>{display(live && Array.isArray(v.cell_temperatures) ? summaryNumber(v.cell_temperatures[i]) : null, 1)} °C</span></div>)}
+    </>}
     <div className="cmd08-unavailable"><span>{s('extremeTemps')}</span><span>{display(n('min_cell_temp'), 1)} / {display(n('max_cell_temp'), 1)} °C</span></div>
   </section>
-  const status = <section className="cmd08-flags">
+  const status = v.layout === 1 ? <section className="cmd08-flags">
+    <Heading title={String(v.protocol)} />
+    {(['vendor_warning', 'vendor_protection', 'charge_limit_v', 'charge_limit_a', 'discharge_limit_v', 'discharge_limit_a'] as const).map(key => {
+      const value = n(key)
+      const flag = key.startsWith('vendor')
+      const allowed = key.startsWith('charge') ? v.charge_allowed : v.discharge_allowed
+      return <div key={key} className="cmd08-operation"><span>{s(`field.${key}`)}</span>
+        <span className={flag && value ? 'cmd08-danger' : ''}>{flag ? hex(value) :
+          live && key.endsWith('_a') && allowed === false ? s('notPermitted') :
+          value === null ? '--' : `${value.toFixed(1)} ${key.endsWith('_a') ? 'A' : 'V'}`}</span></div>
+    })}
+  </section> : <section className="cmd08-flags">
     <Heading title={`${historical}${s('flags')}`} right={<span className={live && flags.allKnown && !flags.activeCount ? 'cmd08-good' : 'cmd08-muted'}>
       {flags.allKnown ? s(flags.activeCount ? 'activeCount' : 'noActive', { count: flags.activeCount }) : s('unknownFlags')}</span>} />
     {(['warning', 'protection', 'fault'] as const).map(group => <div className="cmd08-flag-row" key={group}>
@@ -123,21 +141,21 @@ export default function BmsSummaryView({ summary, loading = false, error, onRefr
     <div className="cmd08-operation"><span className="cmd08-muted">{s('operations')}</span><span>{historical}{operationLabel}</span></div>
   </section>
   const cellSection = <section>
-    <Heading title={s('consistency')} right={<span className="cmd08-muted">{live ? s('validCells', { count: extremes.count }) : '-- / 16'}</span>} />
+    <Heading title={s('consistency')} right={<span className="cmd08-muted">{live && cells.length ? s('validCells', { count: extremes.count, total: cells.length }) : '--'}</span>} />
     <div className="cmd08-three cmd08-cell-stats"><Metric label={s('maxVoltage')} value={display(extremes.max)} unit="mV" subtle={extremes.maxIndex === null ? undefined : cellName(extremes.maxIndex)} />
       <Metric label={s('minVoltage')} value={display(extremes.min)} unit="mV" subtle={extremes.minIndex === null ? undefined : cellName(extremes.minIndex)} />
       <Metric label={s('spread')} value={display(extremes.spread)} unit="mV" /></div>
     <div className="cmd08-legend"><span><i className="cmd08-highest" />{b('max')}</span><span><i className="cmd08-lowest" />{b('min')}</span><span><i className="cmd08-balanced" />{b('balancing')}</span><span>mV</span></div>
     {live && extremes.count ? <ReactECharts option={chartOption} notMerge style={{ height: 215 }} onChartReady={chart => chart.on('click', params => {
-      if (params.componentType === 'series' && typeof params.dataIndex === 'number' && params.dataIndex >= 0 && params.dataIndex < 16) setSelected(params.dataIndex)
+      if (params.componentType === 'series' && typeof params.dataIndex === 'number' && params.dataIndex >= 0 && params.dataIndex < 32) setSelected(params.dataIndex)
     })} /> : <div className="cmd08-chart-empty"><DisconnectOutlined />{s('cellsUnavailable')}</div>}
     <div className="cmd08-cell-grid" role="group" aria-label={b('cellVoltages')}>
       {cells.map((value, i) => <button key={i} aria-label={cellName(i)} aria-pressed={selected === i}
         className={`cmd08-cell ${selected === i ? 'selected' : ''}`} onClick={() => setSelected(i)}>
         <span>{cellName(i)}{balance !== null && !!(balance & (1 << i)) && <i className="cmd08-balance-dot" />}</span><strong>{display(value)}</strong></button>)}
     </div>
-    <div className="cmd08-selection" data-testid="cmd08-selected-cell"><strong>{cellName(selected)}</strong><span>{display(cells[selected])}{cells[selected] !== null && ' mV'}</span>
-      <span className="cmd08-muted">{balance === null ? s('unknown') : s(balance & (1 << selected) ? 'balancing' : 'notBalancing')}</span></div>
+    {cells.length > 0 && <div className="cmd08-selection" data-testid="cmd08-selected-cell"><strong>{cellName(selected)}</strong><span>{display(cells[selected])}{cells[selected] !== null && ' mV'}</span>
+      <span className="cmd08-muted">{balance === null ? s('unknown') : s(balance & (1 << selected) ? 'balancing' : 'notBalancing')}</span></div>}
   </section>
   const capacities = <section className="cmd08-capacities"><Heading title={s('capacity')} right={<span className="cmd08-muted">Ah</span>} />
     <div className="cmd08-three"><Metric label={s('remainCapacity')} value={display(n('capacity_remain'), 3)} />
@@ -150,15 +168,15 @@ export default function BmsSummaryView({ summary, loading = false, error, onRefr
     if (['updated_at', 'reported_at', 'expires_at'].includes(key)) return date(value)
     if (value === null || value === undefined) return '--'
     if (typeof value === 'number') {
-      const units: Record<string, string> = { voltage: 'V', current: 'A', soc: '%', soh: '%', capacity_remain: 'Ah', capacity_full: 'Ah', capacity_design: 'Ah', max_cell_voltage: 'mV', min_cell_voltage: 'mV', max_cell_temp: '°C', min_cell_temp: '°C', mos_temp: '°C', pcb_temp: '°C', env_temp: '°C', age_ms: 'ms', charging_voltage: 'V', total_chg_capacity: 'Ah', total_dsg_capacity: 'Ah', chg_request_current: 'A', chg_request_voltage: 'V', total_chg_capacity_raw: 'Ah', total_dsg_capacity_raw: 'Ah', chg_request_current_raw: '0.1 A', chg_request_voltage_raw: '0.1 V' }
+      const units: Record<string, string> = { charge_limit_v: 'V', discharge_limit_v: 'V', charge_limit_a: 'A', discharge_limit_a: 'A', cell_delta_mv: 'mV', voltage: 'V', current: 'A', soc: '%', soh: '%', capacity_remain: 'Ah', capacity_full: 'Ah', capacity_design: 'Ah', max_cell_voltage: 'mV', min_cell_voltage: 'mV', max_cell_temp: '°C', min_cell_temp: '°C', mos_temp: '°C', pcb_temp: '°C', env_temp: '°C', age_ms: 'ms', charging_voltage: 'V', total_chg_capacity: 'Ah', total_dsg_capacity: 'Ah', chg_request_current: 'A', chg_request_voltage: 'V', total_chg_capacity_raw: 'Ah', total_dsg_capacity_raw: 'Ah', chg_request_current_raw: '0.1 A', chg_request_voltage_raw: '0.1 V' }
       return `${value}${units[key] ? ` ${units[key]}` : ''}`
     }
     return JSON.stringify(value)
   }
-  const details = <section className="cmd08-diagnostics"><Heading title={s('diagnostics')} right={<span className="cmd08-muted">ARM CMD 0x08</span>} />
+  const details = <section className="cmd08-diagnostics"><Heading title={s('diagnostics')} right={<span className="cmd08-muted">{v.layout === 1 ? String(v.protocol) : 'ARM CMD 0x08'}</span>} />
     {!live && <div className="cmd08-historical">{s('historicalOnly')}</div>}
     <details><summary>{s('sampling')}<span>Layout {summaryNumber(v.layout) ?? '--'}</span></summary>
-      <dl>{(['updated_at', 'reported_at', 'expires_at', 'age_ms', 'battery_count', 'bms_online'] as const).map(key => <div key={key}><dt>{s(key)}</dt><dd>{diagnosticValue(key)}</dd></div>)}</dl>
+      <dl>{(['updated_at', 'reported_at', 'expires_at', 'age_ms', 'battery_count', 'bms_online'] as const).map(key => <div key={key}><dt>{key === 'battery_count' && v.layout === 1 ? t('deviceDetail.info.cellCount') : s(key)}</dt><dd>{key === 'battery_count' && v.layout === 1 ? (summary.cells.length || '--') : diagnosticValue(key)}</dd></div>)}</dl>
     </details>
     <details><summary>{s('reportedValues')}<span>{s('snapshot')}</span></summary>
       {reportedMismatch && <div className="cmd08-historical">{s('extremaMismatch')}</div>}
@@ -183,20 +201,20 @@ export default function BmsSummaryView({ summary, loading = false, error, onRefr
         <button key={item.key} aria-label={s(item.key)} aria-pressed={view === item.key} className={view === item.key ? 'active' : ''} onClick={() => setView(item.key)}>{item.icon}<span className="cmd08-navigation-label">{s(item.key)}</span></button>)}
     </nav>
     {!live && <div className="cmd08-notice"><DisconnectOutlined /><div><strong>{stateLabel}</strong><span>{s('historicalOnly')}</span></div></div>}
-    {live && flags.activeCount > 0 && <div className={`cmd08-notice ${flags.protection.active.length || flags.fault.active.length ? 'danger' : 'warning'}`}><WarningOutlined /><div>
+    {live && v.layout === 0 && flags.activeCount > 0 && <div className={`cmd08-notice ${flags.protection.active.length || flags.fault.active.length ? 'danger' : 'warning'}`}><WarningOutlined /><div>
       <strong>{s('activeCount', { count: flags.activeCount })}</strong><span>{s('bmsReported')}: {[...flags.protection.active, ...flags.fault.active, ...flags.warning.active].map(bitName).join(' · ')}</span></div></div>}
     <Spin spinning={loading}>
       {view === 'overview' && <section className="cmd08-summary">
         <div className="cmd08-soc"><div className="cmd08-muted cmd08-label">{s('soc')} <Tooltip title={s('provisional')}><InfoCircleOutlined tabIndex={0} aria-label={s('provisional')} /></Tooltip></div>
           <StorageBatteryVisual soc={soc} unavailableLabel={s('unavailable')} />
-          <div className="cmd08-soc-footer"><span>{live ? flags.operations.active.filter(flag => flag.bit === 8 || flag.bit === 9).map(bitName).join(' · ') || s('noState') : stateLabel}</span>
-            <span className="cmd08-muted">{batteryCount === null ? '--' : s('packCount', { count: batteryCount })}</span></div>
-        </div><div className="cmd08-summary-metrics"><Metric label={b('packVoltage')} value={display(n('voltage'), 2)} unit="V" />
+          <div className="cmd08-soc-footer"><span>{live && v.layout === 0 ? flags.operations.active.filter(flag => flag.bit === 8 || flag.bit === 9).map(bitName).join(' · ') || s('noState') : stateLabel}</span>
+            <span className="cmd08-muted">{v.layout === 1 ? String(v.protocol) : batteryCount === null ? '--' : s('packCount', { count: batteryCount })}</span></div>
+        </div><div className="cmd08-summary-metrics"><Metric label={b('packVoltage')} value={display(n('voltage'), v.protocol === 'PYLON' ? 3 : 2)} unit="V" />
           <Metric label={b('current')} value={display(n('current'), 2)} unit="A" subtle={live ? b('chgPositive') : undefined} />
           <Metric label={<>{s('soh')} <Tooltip title={s('provisional')}><InfoCircleOutlined tabIndex={0} /></Tooltip></>} value={display(percentage('soh'), 1)} unit="%" />
           <Metric label={b('cycleCount')} value={display(n('cycle_count'))} /></div>
       </section>}
-      {view !== 'diagnostics' ? <><div className="cmd08-analysis"><div>{cellSection}</div><aside>{status}{temperature}</aside></div>{capacities}</> : <div className="cmd08-diagnostic-status">{status}{temperature}</div>}
+      {view !== 'diagnostics' ? <><div className="cmd08-analysis"><div>{cellSection}</div><aside>{status}{temperature}</aside></div>{v.layout === 0 && capacities}</> : <div className="cmd08-diagnostic-status">{status}{temperature}</div>}
       {view !== 'cells' && details}
     </Spin>
   </div>

@@ -61,6 +61,8 @@ describe('LoginPage', () => {
 
     const passwordInput = screen.getByPlaceholderText('密码')
     expect(passwordInput).toBeInTheDocument()
+    expect(accountInput).toHaveAttribute('autocomplete', 'username')
+    expect(passwordInput).toHaveAttribute('autocomplete', 'current-password')
   })
 
   it('should show remember account checkbox', () => {

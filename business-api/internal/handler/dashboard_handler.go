@@ -19,6 +19,7 @@ import (
 	"inv-api-server/pkg/timezone"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
@@ -77,84 +78,44 @@ func (h *DashboardHandler) GetStatistics(c *gin.Context) {
 	}
 
 	var deviceStats DeviceStats
+	var deviceSNs []string
 	userFilter, filterArgs := repository.OverviewScopeFilter(plan, systemAdmin, "d", 1)
 	deviceQuery := fmt.Sprintf(`
-		SELECT 
-			COUNT(*) as total,
-			COUNT(*) FILTER (WHERE status = 1) as online,
-			COUNT(*) FILTER (WHERE status = 0) as offline,
-			COUNT(*) FILTER (WHERE status = 2) as fault
+		SELECT COUNT(*),
+			COUNT(*) FILTER (WHERE status = 1),
+			COUNT(*) FILTER (WHERE status = 0),
+			COUNT(*) FILTER (WHERE status = 2),
+			COALESCE(ARRAY_AGG(d.sn::text), ARRAY[]::text[])
 		FROM devices d
 		WHERE deleted_at IS NULL AND %s
 	`, userFilter)
 
-	err := h.db.QueryRow(ctx, deviceQuery, filterArgs...).Scan(
-		&deviceStats.Total, &deviceStats.Online, &deviceStats.Offline, &deviceStats.Fault,
-	)
-	if err != nil {
-		response.Error(c, 500, "get device stats failed")
+	if err := h.db.QueryRow(ctx, deviceQuery, filterArgs...).Scan(
+		&deviceStats.Total, &deviceStats.Online, &deviceStats.Offline, &deviceStats.Fault, &deviceSNs,
+	); err != nil {
+		response.InternalError(c, "get device stats failed", err)
 		return
 	}
 
-	var todayEnergy float64
-	var totalEnergy float64
-
-	var deviceSNs []string
-	snFilter, snFilterArgs := repository.OverviewScopeFilter(plan, systemAdmin, "d", 1)
-	snQuery := fmt.Sprintf(`SELECT sn FROM devices d WHERE deleted_at IS NULL AND %s`, snFilter)
-
-	snRows, err := h.db.Query(ctx, snQuery, snFilterArgs...)
-	if err == nil {
-		defer snRows.Close()
-		for snRows.Next() {
-			var sn string
-			if snRows.Scan(&sn) == nil {
-				deviceSNs = append(deviceSNs, sn)
-			}
-		}
-	}
-
+	var todayEnergy, totalEnergy float64
 	if len(deviceSNs) > 0 {
 		todayStr := timezone.TodayInTimezone(tz)
-		h.db.QueryRow(ctx, `SELECT ROUND(COALESCE(SUM(e.pv_energy),0)::numeric,2)::float8
+		if err := h.db.QueryRow(ctx, `SELECT ROUND(COALESCE(SUM(e.pv_energy),0)::numeric,2)::float8
 			FROM device_energy_day e WHERE e.device_sn=ANY($1) AND e.stat_date=$2::date`,
-			deviceSNs, todayStr).Scan(&todayEnergy)
+			deviceSNs, todayStr).Scan(&todayEnergy); err != nil {
+			response.InternalError(c, "get today energy failed", err)
+			return
+		}
 		if err := h.db.QueryRow(ctx, dashboardTotalEnergySQL, deviceSNs).Scan(&totalEnergy); err != nil {
-			response.InternalError(c, "get total energy failed")
+			response.InternalError(c, "get total energy failed", err)
 			return
 		}
 	}
 
-	type RecentAlarm struct {
-		ID           int64     `json:"id"`
-		DeviceSN     string    `json:"device_sn"`
-		AlarmLevel   int       `json:"alarm_level"`
-		FaultCode    string    `json:"fault_code"`
-		FaultMessage string    `json:"fault_message"`
-		OccurredAt   time.Time `json:"occurred_at"`
-	}
-
-	alarmFilter, alarmArgs := repository.OverviewScopeFilter(plan, systemAdmin, "d", 1)
-	alarmQuery := fmt.Sprintf(`
-		SELECT a.id, a.device_sn, a.alarm_level, a.fault_code, a.fault_message, a.occurred_at
-		FROM alarms a JOIN devices d ON d.sn=a.device_sn
-		WHERE d.deleted_at IS NULL AND %s
-		ORDER BY a.occurred_at DESC LIMIT 5
-	`, alarmFilter)
-
-	rows, err := h.db.Query(ctx, alarmQuery, alarmArgs...)
-	var recentAlarms []RecentAlarm
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var alarm RecentAlarm
-			if err := rows.Scan(&alarm.ID, &alarm.DeviceSN, &alarm.AlarmLevel, &alarm.FaultCode, &alarm.FaultMessage, &alarm.OccurredAt); err == nil {
-				recentAlarms = append(recentAlarms, alarm)
-			}
-		}
-	}
-	if recentAlarms == nil {
-		recentAlarms = []RecentAlarm{}
+	recentAlarms, err := h.recentDashboardAlarms(ctx, plan, systemAdmin)
+	if err != nil {
+		response.InternalError(c, "get recent alarms failed", err)
+		return
 	}
 
 	response.Success(c, gin.H{
@@ -949,6 +910,31 @@ func (h *DashboardHandler) SSE(c *gin.Context) {
 	}
 }
 
+type dashboardRecentAlarm struct {
+	ID           int64     `json:"id"`
+	DeviceSN     string    `json:"device_sn"`
+	AlarmLevel   int       `json:"alarm_level"`
+	FaultCode    string    `json:"fault_code"`
+	FaultMessage string    `json:"fault_message"`
+	OccurredAt   time.Time `json:"occurred_at"`
+}
+
+func (h *DashboardHandler) recentDashboardAlarms(ctx context.Context, plan model.ScopePlan, systemAdmin bool) ([]dashboardRecentAlarm, error) {
+	filter, args := repository.OverviewScopeFilter(plan, systemAdmin, "d", 1)
+	query := fmt.Sprintf(`
+		SELECT a.id, a.device_sn, a.alarm_level, a.fault_code, a.fault_message, a.occurred_at
+		FROM alarms a JOIN devices d ON d.sn=a.device_sn
+		WHERE d.deleted_at IS NULL AND %s
+		ORDER BY a.occurred_at DESC LIMIT 5
+	`, filter)
+
+	rows, err := h.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[dashboardRecentAlarm])
+}
+
 // collectDashboardSSEData 收集 Dashboard SSE 推送数据（匹配前端期望的格式）
 func (h *DashboardHandler) collectDashboardSSEData(ctx context.Context, plan model.ScopePlan, systemAdmin bool) (map[string]interface{}, error) {
 
@@ -969,37 +955,9 @@ func (h *DashboardHandler) collectDashboardSSEData(ctx context.Context, plan mod
 		return nil, err
 	}
 
-	// 最近告警
-	type RecentAlarm struct {
-		ID           int64     `json:"id"`
-		DeviceSN     string    `json:"device_sn"`
-		AlarmLevel   int       `json:"alarm_level"`
-		FaultCode    string    `json:"fault_code"`
-		FaultMessage string    `json:"fault_message"`
-		OccurredAt   time.Time `json:"occurred_at"`
-	}
-
-	alarmFilter, alarmArgs := repository.OverviewScopeFilter(plan, systemAdmin, "d", 1)
-	alarmQuery := fmt.Sprintf(`
-		SELECT a.id, a.device_sn, a.alarm_level, a.fault_code, a.fault_message, a.occurred_at
-		FROM alarms a JOIN devices d ON d.sn=a.device_sn
-		WHERE d.deleted_at IS NULL AND %s
-		ORDER BY a.occurred_at DESC LIMIT 5
-	`, alarmFilter)
-
-	rows, err := h.db.Query(ctx, alarmQuery, alarmArgs...)
-	var recentAlarms []RecentAlarm
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var alarm RecentAlarm
-			if err := rows.Scan(&alarm.ID, &alarm.DeviceSN, &alarm.AlarmLevel, &alarm.FaultCode, &alarm.FaultMessage, &alarm.OccurredAt); err == nil {
-				recentAlarms = append(recentAlarms, alarm)
-			}
-		}
-	}
-	if recentAlarms == nil {
-		recentAlarms = []RecentAlarm{}
+	recentAlarms, err := h.recentDashboardAlarms(ctx, plan, systemAdmin)
+	if err != nil {
+		return nil, err
 	}
 
 	// 匹配前端 DashboardData 的字段名

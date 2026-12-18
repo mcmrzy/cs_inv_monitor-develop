@@ -153,7 +153,7 @@ func startFullServer(cfg *config.Config, db *pgxpool.Pool, rdb *redis.Client) {
 	alarmService := service.NewAlarmService(alarmRepo)
 	modelService := service.NewModelService(modelRepo)
 	batteryService := service.NewBatteryService(batteryRepo)
-	energyScheduleService := service.NewEnergyScheduleService(energyScheduleRepo)
+	energyScheduleService := service.NewEnergyScheduleService(energyScheduleRepo, deviceService, userRepo)
 	// 单设备调试模式：30 秒采样周期切换 + 会话状态机 + 曲线样本查询
 	debugService := service.NewDeviceDebugService(deviceRepo, permChecker, cfg.Backends.DeviceServer, cfg.Backends.InternalKey)
 	debugHandler := handler.NewDeviceDebugHandler(debugService)
@@ -192,7 +192,12 @@ func startFullServer(cfg *config.Config, db *pgxpool.Pool, rdb *redis.Client) {
 	wsHandler := handler.NewWSHandler(rdb, jwtService, authorizationRepo, dataPermission, cfg.CORS.AllowedOrigins)
 	modelHandler := handler.NewModelHandler(modelService)
 	batteryHandler := handler.NewBatteryHandler(batteryService)
-	energyScheduleHandler := handler.NewEnergyScheduleHandler(energyScheduleService)
+	energyWeatherEndpoint := os.Getenv("ENERGY_WEATHER_API")
+	if energyWeatherEndpoint == "" {
+		energyWeatherEndpoint = cfg.Backends.WeatherAPI
+	}
+	energyAdvisor := service.NewEnergyScheduleAdvisor(deviceService, stationService, energyWeatherEndpoint, os.Getenv("ENERGY_WEATHER_API_KEY"), nil)
+	energyScheduleHandler := handler.NewEnergyScheduleHandler(energyScheduleService, deviceService, energyAdvisor)
 	adminHandler := handler.NewAdminHandler(userRepo, modelRepo, permChecker, db, rdb, configService, userService)
 	otaHandler := handler.NewOTAHandler(otaService, db, jpushService, notifyPrefsRepo, emailService, userService)
 	var esaPurger service.CachePurger = service.NoopCachePurger{}
@@ -218,6 +223,8 @@ func startFullServer(cfg *config.Config, db *pgxpool.Pool, rdb *redis.Client) {
 	alertRuleHandler := handler.NewAlertRuleHandler(db)
 	workOrderHandler := handler.NewWorkOrderHandler(db)
 	configHandler := handler.NewConfigHandler(configService)
+	endpointMigration := handler.NewEndpointMigrationHandler(repository.NewEndpointMigrationRepository(db),
+		os.Getenv("ENDPOINT_MIGRATION_SIGNING_SEED"), cfg.Backends.DeviceServer, cfg.Backends.InternalKey)
 	emailTemplateHandler := handler.NewEmailTemplateHandler(emailTemplateRepo, emailService)
 	userOpLogHandler := handler.NewUserOpLogHandler(db)
 	parallelRepo := repository.NewParallelRepository(db)
@@ -254,6 +261,10 @@ func startFullServer(cfg *config.Config, db *pgxpool.Pool, rdb *redis.Client) {
 
 	heartbeatDone := make(chan struct{})
 	defer close(heartbeatDone)
+	energyScheduleCtx, stopEnergySchedule := context.WithCancel(context.Background())
+	defer stopEnergySchedule()
+	go energyScheduleService.RunWorker(energyScheduleCtx)
+	go energyScheduleService.RunSmartChargeWorker(energyScheduleCtx, energyAdvisor)
 	// 浜嬩欢椹卞姩锛氱洃鍚?Redis Keyspace Notification锛屽績璺?key 杩囨湡鏃剁珛鍗虫爣璁拌澶囩绾?
 	go runHeartbeatExpiryListener(rdb, deviceRepo, db, heartbeatDone)
 	// 鍏滃簳锛氭瘡 5 鍒嗛挓鍏ㄩ噺鎵弿涓€娆★紝澶勭悊鐩戝惉鍣ㄥ彲鑳介仐婕忕殑鎯呭喌
@@ -311,6 +322,7 @@ func startFullServer(cfg *config.Config, db *pgxpool.Pool, rdb *redis.Client) {
 		AlertRuleHandler:              alertRuleHandler,
 		WorkOrderHandler:              workOrderHandler,
 		ConfigHandler:                 configHandler,
+		EndpointMigration:             endpointMigration,
 		EmailTemplateHandler:          emailTemplateHandler,
 		UserOpLogHandler:              userOpLogHandler,
 		ParallelHandler:               parallelHandler,
@@ -852,6 +864,7 @@ type RouterDeps struct {
 	AlertRuleHandler              *handler.AlertRuleHandler
 	WorkOrderHandler              *handler.WorkOrderHandler
 	ConfigHandler                 *handler.ConfigHandler
+	EndpointMigration             *handler.EndpointMigrationHandler
 	EmailTemplateHandler          *handler.EmailTemplateHandler
 	UserOpLogHandler              *handler.UserOpLogHandler
 	ParallelHandler               *handler.ParallelHandler
@@ -925,6 +938,9 @@ func setupRouter(cfg *config.Config, deps *RouterDeps) *gin.Engine {
 	}
 
 	internal := router.Group("/api/v1/internal").Use(middleware.InternalAuth(cfg.Backends.InternalKey))
+	factoryCatalogToken := os.Getenv("FACTORY_CATALOG_TOKEN")
+	factoryCatalogURL := os.Getenv("FACTORY_CATALOG_URL")
+	router.POST("/api/v1/internal/factory-catalog/model", deps.ModelHandler.SyncFactoryModel(factoryCatalogToken))
 	{
 		internal.POST("/device-status", internalHandler.DeviceStatus)
 		internal.POST("/device-info", internalHandler.DeviceInfo)
@@ -937,6 +953,8 @@ func setupRouter(cfg *config.Config, deps *RouterDeps) *gin.Engine {
 		internal.POST("/three-phase", internalHandler.IngestThreePhaseV1)
 		internal.POST("/ota-status", internalHandler.OTAStatus)
 		internal.POST("/ota-cmd-ack", internalHandler.OTACmdAck)
+		internal.POST("/ota-catalog", internalHandler.PanelOTACatalog)
+		internal.POST("/panel-weather", internalHandler.PanelWeather)
 	}
 
 	// 固件文件下载（无需认证，设备直接访问 /firmware/xxx.bin）
@@ -1091,6 +1109,7 @@ func setupRouter(cfg *config.Config, deps *RouterDeps) *gin.Engine {
 			devBySN := auth.Group("/devices/by-sn")
 			{
 				devBySN.GET("/:sn", deps.DeviceHandler.GetDetail)
+				devBySN.GET("/:sn/ip-location", deps.DeviceHandler.IPLocation)
 				devBySN.GET("/:sn/realtime", deps.DeviceHandler.GetRealtimeData)
 				devBySN.POST("/:sn/unbind", deps.DeviceHandler.Unbind)
 				devBySN.DELETE("/:sn/unbind", deps.DeviceHandler.Unbind)
@@ -1124,10 +1143,12 @@ func setupRouter(cfg *config.Config, deps *RouterDeps) *gin.Engine {
 				devBySN.GET("/:sn/battery-config", deps.BatteryHandler.GetDeviceConfig)
 				devBySN.PUT("/:sn/battery-config", deps.BatteryHandler.BindDeviceConfig)
 				devBySN.GET("/:sn/energy-schedule", deps.EnergyScheduleHandler.GetSchedule)
-				devBySN.PUT("/:sn/energy-schedule", deps.EnergyScheduleHandler.UpdateSchedule)
-				devBySN.POST("/:sn/control-overrides", deps.EnergyScheduleHandler.CreateOverride)
+				devBySN.GET("/:sn/energy-schedule/advice", deps.EnergyScheduleHandler.GetAdvice)
+				devBySN.GET("/:sn/energy-schedule/runs", deps.EnergyScheduleHandler.GetRuns)
+				devBySN.PUT("/:sn/energy-schedule", middleware.RequirePermission(deps.PermChecker, "devices", "control"), deps.EnergyScheduleHandler.UpdateSchedule)
+				devBySN.POST("/:sn/control-overrides", middleware.RequirePermission(deps.PermChecker, "devices", "control"), deps.EnergyScheduleHandler.CreateOverride)
 				devBySN.GET("/:sn/control-overrides", deps.EnergyScheduleHandler.ListOverrides)
-				devBySN.DELETE("/:sn/control-overrides/:id", deps.EnergyScheduleHandler.CancelOverride)
+				devBySN.DELETE("/:sn/control-overrides/:id", middleware.RequirePermission(deps.PermChecker, "devices", "control"), deps.EnergyScheduleHandler.CancelOverride)
 				// ── 单设备调试模式 ──
 				// 查看沿用设备数据归属；开关沿用 devices:control（与 /control 一致）
 				devBySN.GET("/:sn/debug-session", deps.DebugHandler.GetSession)
@@ -1163,6 +1184,9 @@ func setupRouter(cfg *config.Config, deps *RouterDeps) *gin.Engine {
 			auth.PUT("/notify-settings", deps.NotifyPrefsHandler.Update)
 
 			registerModelRoutes(auth, deps.ModelHandler, deps.PermChecker)
+			factoryCatalogView := middleware.RequirePermission(deps.PermChecker, "models", "view")
+			auth.GET("/models/factory-catalog", factoryCatalogView, handler.FactoryCatalogRead(factoryCatalogURL, factoryCatalogToken, false))
+			auth.GET("/models/factory-catalog/files/:fileId", factoryCatalogView, handler.FactoryCatalogRead(factoryCatalogURL, factoryCatalogToken, true))
 
 			auth.GET("/dashboard/statistics", deps.DashboardHandler.GetStatistics)
 			auth.GET("/dashboard/device-distribution", deps.DashboardHandler.GetDeviceDistribution)
@@ -1218,6 +1242,9 @@ func setupRouter(cfg *config.Config, deps *RouterDeps) *gin.Engine {
 			adminGroup.GET("/runtime-monitor", handler.RuntimeMonitorHandler(runtimeMonitor))
 			adminGroup.GET("/system-config", deps.AdminHandler.GetSystemConfig)
 			adminGroup.PATCH("/system-config", deps.AdminHandler.UpdateSystemConfig)
+			if deps.EndpointMigration != nil {
+				deps.EndpointMigration.RegisterAdmin(adminGroup)
+			}
 			adminGroup.POST("/push-announcement", deps.NotificationHandler.PushAnnouncement)
 
 			adminGroup.GET("/metrics", deps.AdminHandler.GetMetrics)
@@ -1319,6 +1346,9 @@ func setupRouter(cfg *config.Config, deps *RouterDeps) *gin.Engine {
 		// 公开站点配置：客户端/下载页启动时拉取域名等部署相关信息，
 		// 避免在构建期硬编码，便于迁移部署环境。
 		api.GET("/config/public", deps.ConfigHandler.GetPublicConfig)
+		if deps.EndpointMigration != nil {
+			deps.EndpointMigration.RegisterPublic(api)
+		}
 
 		otaGroup := api.Group("/ota").Use(middleware.Auth(deps.JWTService, deps.AuthorizationContextValidator))
 		{
@@ -1436,7 +1466,7 @@ func setupRouter(cfg *config.Config, deps *RouterDeps) *gin.Engine {
 			pipelineHealthSSE := api.Group("/system")
 			pipelineHealthSSE.GET("/pipeline-health/stream",
 				middleware.AuthWithQueryToken(deps.JWTService, deps.AuthorizationContextValidator),
-				handler.PipelineHealthSSE(deps.RDB))
+				deps.PipelineHealthHandler.PipelineHealthSSE())
 		}
 
 		// 调试采样 SSE（EventSource 同样带不了 Authorization 头）：

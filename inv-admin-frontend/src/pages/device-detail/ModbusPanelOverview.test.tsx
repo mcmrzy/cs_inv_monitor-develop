@@ -31,6 +31,27 @@ describe('Modbus panel parameter overview', () => {
     expect(screen.getByText('在手机 App 上连接设备')).toBeInTheDocument()
   })
 
+  it('formats BMS readings without floating point noise and preserves the current direction', async () => {
+    mocks.realtime.mockResolvedValue({ data: { data: {
+      online: true, data_time: new Date().toISOString(),
+      realtime: { battery_voltage: 47.900000000000006, battery_current: -0.30000000000000004, ac_frequency: 49.980000000000004 },
+    } } })
+    renderWithProviders(<ModbusPanelOverview sn="PANEL-BMS" />)
+    expect(await screen.findByText('47.9 V')).toBeInTheDocument()
+    expect(screen.getByText('-0.3 A')).toBeInTheDocument()
+    expect(screen.getByText('49.98 Hz')).toBeInTheDocument()
+  })
+
+  it('keeps measured zero distinct from missing values on a battery-only sample', async () => {
+    mocks.realtime.mockResolvedValue({ data: { data: {
+      online: false, realtime: { battery: { voltage: 48.25, current: -0.0000000001 } },
+    } } })
+    renderWithProviders(<ModbusPanelOverview sn="PANEL-BAT-ONLY" />)
+    expect(await screen.findByText('48.25 V')).toBeInTheDocument()
+    expect(screen.getByText('0 A')).toBeInTheDocument()
+    expect(screen.getAllByText('—').length).toBeGreaterThan(0)
+  })
+
   it('labels offline cached measurements as last samples', async () => {
     mocks.realtime.mockResolvedValue({ data: { data: {
       online: false, data_time: new Date().toISOString(),

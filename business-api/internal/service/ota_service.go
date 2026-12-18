@@ -3,9 +3,8 @@ package service
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
-	"encoding/hex"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"inv-api-server/internal/model"
+	"inv-api-server/internal/otarelease"
 	"inv-api-server/internal/repository"
 	"inv-api-server/pkg/logger"
 	"inv-api-server/pkg/timezone"
@@ -29,6 +29,8 @@ import (
 )
 
 var (
+	ErrInvalidTaskRollout       = errors.New("升级任务灰度比例必须为 1 至 100 的整数")
+	ErrEmptyTaskRollout         = errors.New("当前灰度比例未选中任何设备，未创建任务")
 	ErrDeviceAlreadyAtTarget    = errors.New("设备已是目标版本，无需重复升级")
 	ErrUpgradeAlreadyInProgress = errors.New("设备已有进行中的升级任务")
 )
@@ -137,21 +139,10 @@ var (
 	firmwareMD5Pattern     = regexp.MustCompile(`^[a-fA-F0-9]{32}$`)
 )
 
-const otaReleasePublicKeyHex = "c600cb6b8909f23101306578bd3e27ce8955e18e14dc4849cea5da14e5c787fc"
-
 func verifyFirmwareReleaseSignature(req *CreateFirmwareReq) bool {
-	publicKey, err := hex.DecodeString(otaReleasePublicKeyHex)
-	if err != nil || len(publicKey) != ed25519.PublicKeySize {
-		return false
-	}
-	signature, err := base64.StdEncoding.Strict().DecodeString(req.ReleaseSignature)
-	if err != nil || len(signature) != ed25519.SignatureSize {
-		return false
-	}
-	message := fmt.Sprintf(
-		"CS_INV_OTA_V1\ntarget=%s\nversion=%s\nsize=%d\nsha256=%s\nsecurity_version=%d\n",
-		req.TargetChip, req.Version, req.FileSize, req.FileSHA256, req.SecurityVersion)
-	return ed25519.Verify(ed25519.PublicKey(publicKey), []byte(message), signature)
+	m := otarelease.Manifest{Target: req.TargetChip, Version: req.Version, Size: req.FileSize,
+		SHA256: req.FileSHA256, SecurityVersion: req.SecurityVersion}
+	return m.Verify(otarelease.PublicKey(), req.ReleaseSignature)
 }
 
 // ValidateFirmwareRequest applies the same integrity and addressing rules to
@@ -167,6 +158,16 @@ func ValidateFirmwareRequest(req *CreateFirmwareReq) error {
 	req.FileSHA256 = strings.ToLower(strings.TrimSpace(req.FileSHA256))
 	req.FileMD5 = strings.ToLower(strings.TrimSpace(req.FileMD5))
 	req.ReleaseSignature = strings.TrimSpace(req.ReleaseSignature)
+	if req.Model == otarelease.UnifiedScope && (!otarelease.UnifiedPanel(req.TargetChip, req.Version) ||
+		len(req.HardwareVersions) != 0 || len(req.BoardCodes) != 0 || !strings.HasPrefix(req.FileURL, "/firmware/") || !strings.HasSuffix(strings.ToLower(req.FileURL), ".bin")) {
+		return fmt.Errorf("视源机型通用固件仅支持 ESP 面板统一版应用 BIN（版本须为 x.y.z-modbus-unified），不能指定单机型硬件范围")
+	}
+	if (req.TargetChip == "dsp" && otarelease.CVTESuffix(req.Model) != "") || strings.Contains(strings.ToLower(req.Version), "-cvte") {
+		if !otarelease.CVTEMatches(req.Model, req.TargetChip, req.Version) || !strings.HasSuffix(strings.ToLower(req.FileURL), ".bin") ||
+			req.FileSize < 768 || req.FileSize > otarelease.MaxCVTEBytes || req.FileSize%256 != 0 || !strings.HasPrefix(req.FileURL, "/firmware/") {
+			return fmt.Errorf("CVTE 主控须上传对应机型的 DSP 原厂 BIN，并填写匹配的目标版本")
+		}
+	}
 	if !firmwareTokenPattern.MatchString(req.Model) || !firmwareVersionPattern.MatchString(req.Version) {
 		return fmt.Errorf("型号或版本号格式无效")
 	}
@@ -195,7 +196,7 @@ func ValidateFirmwareRequest(req *CreateFirmwareReq) error {
 	if c, bad := deviceURLUnsafeByte(req.FileURL); bad {
 		return fmt.Errorf("固件地址含空格或非 ASCII 字节（%q），设备端无法解析", string([]byte{c}))
 	}
-	// 签名可选：仅当提供了安全版本或签名时才要求校验通过（管理后台上传固件不再强制填写）
+	// 允许未签名草稿。面板在显式发布时自动签名，随上传提交的签名必须先验签。
 	if req.SecurityVersion > 0 || req.ReleaseSignature != "" {
 		if !verifyFirmwareReleaseSignature(req) {
 			return fmt.Errorf("固件 Ed25519 发布签名或安全版本无效")
@@ -205,7 +206,29 @@ func ValidateFirmwareRequest(req *CreateFirmwareReq) error {
 }
 
 func (s *OTAService) ListFirmware(ctx context.Context, model string) ([]model.Firmware, error) {
-	return s.repo.ListFirmware(ctx, model)
+	list, err := s.repo.ListFirmware(ctx, model)
+	for i := range list {
+		list[i].SignatureState = panelSignatureState(&list[i])
+	}
+	return list, err
+}
+
+func panelSignatureState(f *model.Firmware) string {
+	if !otarelease.Required(f.TargetChip, f.Version) {
+		return ""
+	}
+	if f.SecurityVersion == 0 && f.ReleaseSignature == "" {
+		if f.ReleaseStatus == model.FirmwareReleasePublished {
+			return "missing"
+		}
+		return "pending"
+	}
+	m := otarelease.Manifest{Target: f.TargetChip, Version: f.Version, Size: f.FileSize,
+		SHA256: f.FileSHA256, SecurityVersion: f.SecurityVersion}
+	if m.Signable() && m.Verify(otarelease.PublicKey(), f.ReleaseSignature) {
+		return "verified"
+	}
+	return "invalid"
 }
 
 func (s *OTAService) GetFirmware(ctx context.Context, id int64) (*model.Firmware, error) {
@@ -345,10 +368,9 @@ func (s *OTAService) SendUpgradeCommand(ctx context.Context, du *model.DeviceUpg
 		return
 	}
 	if device != nil && !device.IsOnline {
+		logger.Info("OTA delivery deferred: device offline",
+			zap.String("sn", du.DeviceSN), zap.Int64("upgrade_id", du.ID))
 		return // Keep the durable pending record until the device reconnects.
-	}
-	if s.rdb != nil && s.rdb.Exists(ctx, "device:heartbeat:"+du.DeviceSN).Val() == 0 {
-		return
 	}
 	if s.repo != nil {
 		if err := s.repo.ValidateUpgradeSnapshot(ctx, du.ID, du.DeviceSN, du.FirmwareID); err != nil {
@@ -953,27 +975,26 @@ func (s *OTAService) GetAllOTAHistory(ctx context.Context, userID int64, isSyste
 
 // ========== App版本管理 ==========
 
-// CheckAppUpdate 检查App是否有新版本
-func (s *OTAService) CheckAppUpdate(ctx context.Context, platform string, currentVersionCode int, userID int64) (*model.AppVersion, bool, error) {
-	latest, err := s.repo.GetLatestAppVersion(ctx, platform)
+var installationIDPattern = regexp.MustCompile("^[a-zA-Z0-9_-]{16,128}$")
+
+// A stable threshold in [1,100] keeps existing installations in the cohort as
+// the percentage grows. Clients without an identifier see public releases only.
+func appRolloutThreshold(installationID string) int {
+	if !installationIDPattern.MatchString(installationID) {
+		return 100
+	}
+	digest := sha256.Sum256([]byte(installationID))
+	return 1 + int(binary.BigEndian.Uint32(digest[:4])%100)
+}
+
+func (s *OTAService) CheckAppUpdate(ctx context.Context, platform string, currentVersionCode int, installationID string) (*model.AppVersion, bool, error) {
+	latest, err := s.repo.GetAppVersionForRollout(ctx, platform, appRolloutThreshold(installationID))
 	if err != nil {
 		return nil, false, err
 	}
-	hasUpdate := latest.VersionCode > currentVersionCode
-	if !hasUpdate {
-		return latest, false, nil
-	}
-	// 灰度过滤：判断当前用户是否在灰度范围内
-	if latest.RolloutPercentage > 0 && latest.RolloutPercentage < 100 {
-		if !isInRollout(userID, latest.ID, latest.RolloutPercentage) {
-			return latest, false, nil // 用户不在灰度范围，返回无更新
-		}
-	}
-	return latest, true, nil
+	return latest, latest.VersionCode > currentVersionCode, nil
 }
 
-// GetLatestAppVersion 返回指定平台最新的已发布版本。
-// 与 CheckAppUpdate 的区别：不做灰度过滤，供公开下载页展示最新版本。
 func (s *OTAService) GetLatestAppVersion(ctx context.Context, platform string) (*model.AppVersion, error) {
 	return s.repo.GetLatestAppVersion(ctx, platform)
 }
@@ -1690,6 +1711,10 @@ func (s *OTAService) CreateUpgradeTask(ctx context.Context, req *CreateUpgradeTa
 		return nil, fmt.Errorf("请至少选择一台设备")
 	}
 
+	if req.RolloutPercent < 1 || req.RolloutPercent > 100 {
+		return nil, ErrInvalidTaskRollout
+	}
+
 	// 确定目标版本
 	targetVersion := ""
 	if req.TaskType == "single" && req.FirmwareID != nil {
@@ -1715,7 +1740,7 @@ func (s *OTAService) CreateUpgradeTask(ctx context.Context, req *CreateUpgradeTa
 
 	// 灰度处理（确定性哈希）
 	deviceSNs := req.DeviceSNs
-	if req.RolloutPercent > 0 && req.RolloutPercent < 100 {
+	if req.RolloutPercent < 100 {
 		var entityID int64
 		if req.PackageID != nil {
 			entityID = *req.PackageID
@@ -1727,6 +1752,9 @@ func (s *OTAService) CreateUpgradeTask(ctx context.Context, req *CreateUpgradeTa
 			if isDeviceInRollout(sn, entityID, req.RolloutPercent) {
 				selected = append(selected, sn)
 			}
+		}
+		if len(selected) == 0 {
+			return nil, ErrEmptyTaskRollout
 		}
 		deviceSNs = selected
 	}
@@ -2298,7 +2326,10 @@ func (s *OTAService) GetAllUserIDs(ctx context.Context) ([]int64, error) {
 // SelectByRollout 确定性灰度选取：基于 userID + entityID 哈希
 // 同一个 userID + entityID 组合，结果始终一致
 func SelectByRollout(userIDs []int64, entityID int64, percent int) []int64 {
-	if percent >= 100 || percent <= 0 {
+	if percent <= 0 || percent > 100 {
+		return nil
+	}
+	if percent == 100 {
 		return userIDs
 	}
 	var selected []int64

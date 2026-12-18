@@ -147,6 +147,7 @@ CREATE TABLE IF NOT EXISTS device_models (
     model_name      VARCHAR(100) NOT NULL,     -- 显示名称如 "5000TL 逆变器"
     manufacturer    VARCHAR(50),                -- 制造商
     category        VARCHAR(20) NOT NULL DEFAULT 'inverter',  -- inverter/battery/meter
+    factory_catalog_revision BIGINT NOT NULL DEFAULT 0,
     rated_power_kw  DECIMAL(8,2) DEFAULT 0,    -- 额定功率 kW
     data_fields     JSONB NOT NULL DEFAULT '{}',  -- 该型号的标准字段定义
     field_mapping   JSONB NOT NULL DEFAULT '{}',  -- MQTT字段→标准字段映射
@@ -7300,7 +7301,11 @@ BEGIN
  IF NOT FOUND OR f.release_status<>'published' OR f.status<>1 THEN
   RAISE EXCEPTION 'firmware_not_published';
  END IF;
- IF f.model IS DISTINCT FROM d.model OR f.target_chip IS DISTINCT FROM NEW.target_chip THEN
+ IF f.target_chip IS DISTINCT FROM NEW.target_chip OR
+    (CASE WHEN f.model = 'KU-MODBUS-UNIFIED' THEN
+      f.target_chip <> 'esp' OR COALESCE(d.model, '') NOT IN ('PWR2KH12H1','2KU','3KU','6KU','12KU')
+      OR COALESCE(f.version, '') !~ '^[0-9]+[.][0-9]+[.][0-9]+-modbus-unified$'
+    ELSE f.model IS DISTINCT FROM d.model END) THEN
   RAISE EXCEPTION 'firmware_incompatible';
  END IF;
  NEW.identity_revision:=NULL; NEW.module_revision:=NULL;

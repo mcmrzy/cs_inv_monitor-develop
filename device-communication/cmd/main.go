@@ -151,6 +151,9 @@ func main() {
 			mqttClient.SetBindingQueryHandler(bindingService.Enqueue)
 			logger.Info("Signed binding state responder enabled", zap.Int("key_id", 1))
 		}
+		catalogService := service.NewPanelRPCService(cfg.Backends.APIServer, cfg.Backends.InternalKey, mqttClient)
+		catalogService.Start(ctx)
+		mqttClient.SetPanelQueryHandler(catalogService.Enqueue)
 		if err := mqttClient.Connect(ctx); err != nil {
 			logger.Fatal("Failed to connect MQTT", zap.Error(err))
 		}
@@ -197,7 +200,18 @@ func main() {
 					zap.String("sn", sn), zap.Bool("online", online), zap.Error(err))
 			}
 		})
-		mqttClient.SetCmdResultHandler(dataService.HandleCmdResult)
+		endpointRepo := repository.NewDeviceRepository(db)
+		mqttClient.SetCmdResultHandler(func(sn string, payload []byte) {
+			if receipt, ok := mqtt.DecodeEndpointReceipt(sn, payload); ok {
+				storeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				if err := endpointRepo.RecordEndpointMigration(storeCtx, sn, receipt.Revision, receipt.Status); err != nil {
+					logger.Warn("Endpoint migration receipt failed", zap.Error(err))
+				}
+				return
+			}
+			dataService.HandleCmdResult(sn, payload)
+		})
 
 		// 注册 MQTT 直连告警处理：alarm 主题消息直接 POST 到 api-server
 		if alertConsumer != nil {
@@ -229,8 +243,10 @@ func main() {
 		protocolParser.SetStateManager(stateManager)
 		protocolParser.SetWaitGroup(&kafkaWG)
 		protocolParser.Start(ctx)
+		go stateManager.PublishPipelineSamples(ctx, cfg.Kafka.Brokers, consumerGroup, cfg.Kafka.TelemetryTopic, cfg.Kafka.AlarmTopic)
 
 		if alertConsumer != nil {
+			alertConsumer.WithMetrics(stateManager.GetIngestMetrics())
 			alertConsumer.SetWaitGroup(&kafkaWG)
 			alertConsumer.Start(ctx)
 		}
@@ -254,7 +270,7 @@ func main() {
 		}
 	}
 
-	router := setupRouter(cfg, dataService, stateManager, rdb)
+	router := setupRouter(cfg, dataService, stateManager, rdb, mqttClient)
 
 	srv := &http.Server{
 		Addr:         fmt.Sprintf(":%d", cfg.Server.Port),
@@ -382,7 +398,7 @@ func initRedis(cfg *config.Config) (*redis.Client, error) {
 	return rdb, nil
 }
 
-func setupRouter(cfg *config.Config, dataService *service.DataService, stateManager *service.DeviceStateManager, rdb *redis.Client) *gin.Engine {
+func setupRouter(cfg *config.Config, dataService *service.DataService, stateManager *service.DeviceStateManager, rdb *redis.Client, mqttClients ...*mqtt.Client) *gin.Engine {
 	if cfg.Server.Mode == "release" {
 		gin.SetMode(gin.ReleaseMode)
 	}
@@ -418,7 +434,11 @@ func setupRouter(cfg *config.Config, dataService *service.DataService, stateMana
 
 		// Add extended health metrics
 		healthMetrics := stateManager.GetHealthMetrics(ctx)
-		status["kafka_lag"] = healthMetrics.KafkaLag
+		if healthMetrics.KafkaLag >= 0 {
+			status["kafka_lag"] = healthMetrics.KafkaLag
+		} else {
+			status["kafka_lag"] = nil
+		}
 		status["dlq_pending"] = healthMetrics.DLQPending
 		status["uptime_seconds"] = int64(healthMetrics.UptimeSecs)
 
@@ -450,7 +470,9 @@ func setupRouter(cfg *config.Config, dataService *service.DataService, stateMana
 		healthMetrics := stateManager.GetHealthMetrics(c.Request.Context())
 		builder.WriteString("# HELP inv_kafka_consumer_lag_total Total Kafka consumer lag across all partitions\n")
 		builder.WriteString("# TYPE inv_kafka_consumer_lag_total gauge\n")
-		builder.WriteString(fmt.Sprintf("inv_kafka_consumer_lag_total %d\n", healthMetrics.KafkaLag))
+		if healthMetrics.KafkaLag >= 0 {
+			builder.WriteString(fmt.Sprintf("inv_kafka_consumer_lag_total %d\n", healthMetrics.KafkaLag))
+		}
 
 		builder.WriteString("# HELP inv_dlq_pending_messages_total Pending messages in dead letter queue\n")
 		builder.WriteString("# TYPE inv_dlq_pending_messages_total gauge\n")
@@ -481,6 +503,25 @@ func setupRouter(cfg *config.Config, dataService *service.DataService, stateMana
 
 	api := router.Group("/api/v1").Use(internalAuth())
 	{
+		api.POST("/device/:sn/endpoint-migration", func(c *gin.Context) {
+			if cfg.Backends.InternalKey == "" || len(mqttClients) == 0 || mqttClients[0] == nil {
+				c.Status(http.StatusServiceUnavailable)
+				return
+			}
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1024)
+			var envelope mqtt.EndpointEnvelope
+			if c.ShouldBindJSON(&envelope) != nil {
+				c.Status(http.StatusBadRequest)
+				return
+			}
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+			defer cancel()
+			if err := mqttClients[0].PublishEndpointMigration(ctx, c.Param("sn"), envelope); err != nil {
+				c.Status(http.StatusBadGateway)
+				return
+			}
+			c.Status(http.StatusAccepted)
+		})
 		api.GET("/device/:sn/online", func(c *gin.Context) {
 			sn := c.Param("sn")
 			online := dataService.IsDeviceOnline(sn)

@@ -46,7 +46,7 @@ abstract class RealtimeDataService {
 }
 
 class RealtimeDataServiceImpl implements RealtimeDataService {
-  final String _baseUrl;
+  final String? _baseUrl;
 
   final Map<String, Timer> _pollingTimers = {};
   final Map<String, InverterRealtime> _latestData = {};
@@ -60,7 +60,7 @@ class RealtimeDataServiceImpl implements RealtimeDataService {
 
   RealtimeDataServiceImpl({
     String? baseUrl,
-  }) : _baseUrl = baseUrl ?? AppConfig.apiBaseUrl;
+  }) : _baseUrl = baseUrl;
 
   @override
   Stream<InverterRealtime> get realtimeDataStream => _realtimeController.stream;
@@ -143,7 +143,8 @@ class RealtimeDataServiceImpl implements RealtimeDataService {
       final token = await getIt<StorageService>().getToken();
 
       // API 路径: /devices/by-sn/:sn/realtime
-      final uri = Uri.parse('$_baseUrl/devices/by-sn/$deviceSN/realtime');
+      final base = _baseUrl ?? AppConfig.apiBaseUrl;
+      final uri = Uri.parse('$base/devices/by-sn/$deviceSN/realtime');
       final headers = <String, String>{
         'Content-Type': 'application/json',
       };
@@ -240,9 +241,10 @@ class RealtimeDataServiceImpl implements RealtimeDataService {
   ) {
     return InverterRealtime.fromJson({
       ...realtime,
+      if (responseData['diagnostics'] is Map) 'diagnostics': responseData['diagnostics'],
       'device_sn': deviceSN,
       'updated_at': realtime['updated_at'] ?? responseData['data_time'],
-      'online': realtime['online'] ?? responseData['online'],
+      'online': responseData['online'] ?? realtime['online'],
     });
   }
 

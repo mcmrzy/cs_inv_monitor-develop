@@ -19,8 +19,9 @@ import {
 } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import { deviceApi } from '@/services/deviceApi'
+import { useServiceCommand } from './useServiceCommand'
 import api from '@/services/api'
-import { commandApi } from '@/services/commandApi'
+import BatchControlModal from './components/BatchControlModal'
 import { modelApi } from '@/services/modelApi'
 import { userApi } from '@/services/userApi'
 import useAuthStore from '@/stores/authStore'
@@ -39,6 +40,7 @@ const { RangePicker } = DatePicker
 const { Dragger } = Upload
 
 interface DeviceRecord {
+  diagnostics?: { state?: string }
   id: string
   sn: string
   /** 用户自定义的设备名称，未设置时为空 */
@@ -61,7 +63,10 @@ interface DeviceRecord {
   installer?: { nickname: string; phone: string }
 }
 
+const issueKeys = ['no_data', 'long_offline', 'model', 'firmware', 'ota_failed', 'flapping'] as const
+
 interface DeviceFilters {
+  issue?: typeof issueKeys[number]
   keyword?: string
   status?: string
   model?: string
@@ -118,10 +123,8 @@ const DevicesPage: React.FC = () => {
   const [pageSize, setPageSize] = useState(20)
   const [filters, setFilters] = useState<DeviceFilters>({})
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([])
-  // 批量控制命令（受控状态，避免从 DOM 取 antd Select 值失败的假动作）
-  const [batchControlOpen, setBatchControlOpen] = useState(false)
-  const [batchCmd, setBatchCmd] = useState<'restart' | 'query_status'>('restart')
-  const [batchControlExecuting, setBatchControlExecuting] = useState(false)
+  const [controlTargets, setControlTargets] = useState<string[]>([])
+  const serviceCommand = useServiceCommand()
 
   const [addModalOpen, setAddModalOpen] = useState(false)
   const [hardwareSn, setHardwareSn] = useState<string | null>(null)
@@ -197,6 +200,7 @@ const DevicesPage: React.FC = () => {
       page,
       pageSize,
     }
+    if (filters.issue) params.issue = filters.issue
     if (filters.keyword) params.keyword = filters.keyword
     if (filters.status) params.status = filters.status
     if (filters.model) params.model = filters.model
@@ -507,6 +511,7 @@ const DevicesPage: React.FC = () => {
   }
 
   const handleReset = () => {
+    setSelectedRowKeys([])
     setFilters({})
     setPage(1)
     queryClient.invalidateQueries({ queryKey: ['devices'] })
@@ -544,24 +549,6 @@ const DevicesPage: React.FC = () => {
       return
     }
     requestUnbindMutation.mutate({ sn: unbindTargetSn, reason: unbindReason })
-  }
-
-  const handleBatchControlSubmit = async () => {
-    setBatchControlExecuting(true)
-    try {
-      await commandApi.batchControl({
-        device_sns: selectedRowKeys.map(String),
-        command: batchCmd,
-        params: {},
-      })
-      messageApi.success(t('dev.batchControlSuccess'))
-      setSelectedRowKeys([])
-      setBatchControlOpen(false)
-    } catch {
-      messageApi.error(t('dev.batchControlFailed'))
-    } finally {
-      setBatchControlExecuting(false)
-    }
   }
 
   // 批量解绑/删除：确认后打开进度弹窗，串行逐台执行并逐条上报进度
@@ -608,22 +595,19 @@ const DevicesPage: React.FC = () => {
 
   // 行内快捷指令（自原详情抽屉迁移）：重启需二次确认，查询状态直接下发；离线设备禁用
   const handleQuickCommand = (sn: string, command: 'restart' | 'query_status') => {
+    if (serviceCommand.busy[sn]) return
     if (command === 'restart') {
       // Dropdown 菜单项无法内嵌 Popconfirm，使用等效的 modal.confirm 二次确认
       modal.confirm({
         title: t('dev.confirmRestart'),
+        content: sn,
         okText: t('dev.confirmRestartBtn'),
         cancelText: t('common.cancel'),
-        onOk: () =>
-          commandApi.execute(sn, { command: 'restart', params: {} })
-            .then(() => messageApi.success(t('dev.restartSuccess')))
-            .catch(() => messageApi.error(t('dev.restartFailed'))),
+        onOk: () => { void serviceCommand.run(sn, command) },
       })
       return
     }
-    commandApi.execute(sn, { command: 'query_status', params: {} })
-      .then(() => messageApi.success(t('dev.querySuccess')))
-      .catch(() => messageApi.error(t('dev.queryFailed')))
+    void serviceCommand.run(sn, command)
   }
 
   const handleImportFile = (file: File) => {
@@ -786,6 +770,7 @@ const DevicesPage: React.FC = () => {
     },
     {
       key: 'batchControl',
+      disabled: !hasPermission('devices:control'),
       label: t('dev.batchControl'),
       icon: <ThunderboltOutlined />,
       onClick: () => {
@@ -793,8 +778,7 @@ const DevicesPage: React.FC = () => {
           messageApi.warning(t('dev.selectDevicesFirst'))
           return
         }
-        setBatchCmd('restart')
-        setBatchControlOpen(true)
+        setControlTargets(selectedRowKeys.map(String))
       },
     },
   ]
@@ -894,7 +878,14 @@ const DevicesPage: React.FC = () => {
       dataIndex: 'status',
       key: 'status',
       width: 100,
-      render: (status: number) => <StatusBadge status={status} />,
+      render: (status: number, row: DeviceRecord) => {
+        const state = row.diagnostics?.state
+        return <Space direction="vertical" size={2}>
+          <StatusBadge status={status} />
+          {state && ['inverter_fault', 'bms_fault', 'stale'].includes(state) &&
+            <Tag color="warning">{t('dev.diag.' + state)}</Tag>}
+        </Space>
+      },
     },
     {
       title: t('common.lastOnline'),
@@ -1009,20 +1000,20 @@ const DevicesPage: React.FC = () => {
                       key: 'restart',
                       icon: <ReloadOutlined />,
                       label: t('dev.restartDevice'),
-                      disabled: record.status === 0,
+                      disabled: !!serviceCommand.busy[record.sn] || record.status === 0 || !hasPermission('devices:control'),
                       onClick: () => handleQuickCommand(record.sn, 'restart'),
                     },
                     {
                       key: 'query_status',
                       icon: <ThunderboltOutlined />,
                       label: t('dev.queryStatus'),
-                      disabled: record.status === 0,
+                      disabled: !!serviceCommand.busy[record.sn] || record.status === 0 || !hasPermission('devices:control'),
                       onClick: () => handleQuickCommand(record.sn, 'query_status'),
                     },
                   ],
                 }}
               >
-                <Button type="link" size="small" icon={<MoreOutlined />}>
+                <Button type="link" size="small" icon={<MoreOutlined />} loading={!!serviceCommand.busy[record.sn]}>
                   {t('dev.moreActions')}
                 </Button>
               </Dropdown>
@@ -1168,6 +1159,18 @@ const DevicesPage: React.FC = () => {
       {(!canDirectUnbind || unbindApprovalTab === 'devices') && (
         <>
           <Card style={{ marginBottom: 16 }}>
+            <Space wrap size={[8, 8]} style={{ marginBottom: 14 }}>
+              {issueKeys.map((issue) => (
+                <Button key={issue} size="small" type={filters.issue === issue ? 'primary' : 'default'}
+                  aria-pressed={filters.issue === issue} onClick={() => {
+                    setFilters((current) => ({ ...current, issue: current.issue === issue ? undefined : issue }))
+                    setPage(1)
+                    setSelectedRowKeys([])
+                  }}>
+                  {t('dev.issue.' + issue)}
+                </Button>
+              ))}
+            </Space>
             <Row gutter={[12, 12]} align="middle">
               <Col xs={24} sm={8} md={6}>
                 <Input.Search
@@ -1305,7 +1308,7 @@ const DevicesPage: React.FC = () => {
                 pageSize,
                 total: devicesRes?.total ?? 0,
                 showSizeChanger: true,
-                pageSizeOptions: ['10', '20', '50'],
+                pageSizeOptions: ['10', '20', '50', '100'],
                 showTotal: (total) => t('common.total', { total }),
                 onChange: (p, ps) => {
                   setPage(p)
@@ -1612,27 +1615,12 @@ const DevicesPage: React.FC = () => {
         onSettled={handleBulkSettled}
       />
 
-      {/* 批量控制命令Modal */}
-      <Modal
-        title={t('dev.batchControlTitle')}
-        open={batchControlOpen}
-        onCancel={() => setBatchControlOpen(false)}
-        onOk={handleBatchControlSubmit}
-        confirmLoading={batchControlExecuting}
-        okText={t('common.confirm')}
-        cancelText={t('common.cancel')}
-      >
-        <p>{t('dev.batchControlConfirm', { count: selectedRowKeys.length, cmd: batchCmd })}</p>
-        <Select
-          value={batchCmd}
-          style={{ width: '100%', marginTop: 8 }}
-          onChange={(v) => setBatchCmd(v)}
-          options={[
-            { label: 'restart', value: 'restart' },
-            { label: 'query_status', value: 'query_status' },
-          ]}
-        />
-      </Modal>
+      {controlTargets.length > 0 && (
+        <BatchControlModal sns={controlTargets} onClose={(sent) => {
+          setControlTargets([])
+          if (sent) setSelectedRowKeys([])
+        }} />
+      )}
 
       {/* 绑定电站Modal */}
       <Modal

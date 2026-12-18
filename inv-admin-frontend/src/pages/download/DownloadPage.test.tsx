@@ -5,7 +5,7 @@ import { server } from '@/test/mocks/server'
 import { renderAsAdmin } from '@/test/test-utils'
 import DownloadPage from './index'
 
-const CANONICAL_LATEST_URL = 'https://api.jiuxiaoyw.online/api/v1/ota/app/latest'
+const CANONICAL_LATEST_URL = '/api/v1/ota/app/latest'
 const FALLBACK_LATEST_URL = '/app-release-info'
 
 const releasePayload = (overrides: Record<string, unknown> = {}) => ({

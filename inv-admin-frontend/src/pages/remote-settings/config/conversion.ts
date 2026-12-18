@@ -82,7 +82,7 @@ export function resolveFieldMeta(
       unit: backend.unit || fallback?.unit,
       min: backend.min ?? fallback?.min,
       max: backend.max ?? fallback?.max,
-      step: backend.step ?? fallback?.step,
+      step: backend.step ?? fallback?.step ?? (backend.scale > 0 && backend.scale < 1 ? backend.scale : undefined),
       enumOptions: enumOptions ?? fallback?.enumKeys?.map((k, i) => ({ value: fallback.enumValues?.[i] ?? i, semanticKey: k })),
       visibility: backend.visibility?.param
         ? { param: backend.visibility.param, eq: backend.visibility.eq, ne: backend.visibility.ne, in: backend.visibility.in }

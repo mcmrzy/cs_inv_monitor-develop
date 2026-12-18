@@ -1,0 +1,45 @@
+.login-page {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: 40px 20px;
+}
+.login-panel { max-width: 1060px; min-height: 78vh; border-radius: 24px; }
+.login-brand { display: flex; min-width: 0; overflow-wrap: anywhere; }
+.login-form-panel { width: 460px; min-width: 0; background: rgba(255,255,255,.75); }
+.login-tools { display: flex; align-items: center; justify-content: flex-end; padding: 16px 24px; }
+.login-mobile-logo { display: none; }
+.login-content { flex: 1; display: flex; align-items: center; justify-content: center; padding: 0 36px 40px; }
+.login-options { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.login-content .ant-space-compact .ant-input-affix-wrapper { min-width: 0; flex: 1; }
+.login-content .ant-space-compact .ant-btn { flex: none; }
+
+@media (max-width: 900px) {
+  .login-page {
+    padding: max(16px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+             max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  }
+  .login-panel { max-width: 440px; min-height: auto; border-radius: 20px; }
+  .login-brand { display: none; }
+  .login-form-panel { width: 100%; background: rgba(255,255,255,.94); }
+  .login-tools { justify-content: space-between; padding: 18px 10px 18px clamp(16px, 6vw, 40px); }
+  .login-mobile-logo { display: block; width: min(41vw, 156px); height: auto; max-height: 46px; object-fit: contain; object-position: left; }
+  .login-content { padding: 0 clamp(16px, 6vw, 40px) 24px; }
+  .login-content .ant-form-item { margin-bottom: 20px; }
+  .login-tabs button { min-height: 44px; min-width: 0; }
+  .login-content input { font-size: 16px; scroll-margin-block: 80px; }
+  .login-content .ant-input-affix-wrapper, .login-content .ant-btn { height: 50px !important; }
+  .login-content .ant-space-compact .ant-btn { min-width: 0 !important; padding-inline: 12px; font-size: 14px !important; }
+  .login-options a { font-size: 14px !important; }
+  .login-content .ant-segmented-item-label { min-height: 40px; line-height: 40px; }
+  .slider-captcha-modal .ant-modal-content { padding: 12px; }
+}
+@media (max-width: 360px), (max-height: 560px) and (max-width: 900px) {
+  .login-tools { padding-block: 10px; }
+  .login-content { padding-inline: 16px; padding-bottom: 16px; }
+  .login-content .ant-form-item { margin-bottom: 16px; }
+  .login-content .ant-space-compact .ant-btn { padding-inline: 8px; }
+}

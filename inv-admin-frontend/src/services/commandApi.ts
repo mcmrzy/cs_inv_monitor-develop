@@ -7,5 +7,5 @@ export const commandApi = {
   getHistory: (sn: string, params?: { page?: number; page_size?: number }) =>
     api.get(`/devices/by-sn/${sn}/commands/history`, { params, expectedDataShape: 'page' }),
   batchControl: (data: { device_sns: string[]; command: string; params: any }) =>
-    api.post('/devices/batch/control', data),
+    api.post('/devices/batch/control', { sns: data.device_sns, command: data.command, params: data.params }, { expectedDataShape: 'object' }),
 }

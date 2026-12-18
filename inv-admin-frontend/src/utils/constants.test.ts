@@ -1,12 +1,26 @@
 import { describe, it, expect } from 'vitest'
 import {
   parseFaultCode,
+  displayAlarmCode,
   getAlarmLevelDisplay,
   DEVICE_STATUS_MAP,
   ALARM_LEVEL_MAP,
   ALARM_CODE_LEVEL,
   ALARM_CODE_MESSAGE,
 } from './constants'
+
+describe('displayAlarmCode', () => {
+  it('shows W33-W37 without renumbering other events', () => {
+    expect(displayAlarmCode('0x4a07')).toBe('W33')
+    expect(displayAlarmCode(18952)).toBe('W34')
+    expect(displayAlarmCode('18953')).toBe('W35')
+    expect(displayAlarmCode('0x4A0A')).toBe('W36')
+    expect(displayAlarmCode(18955)).toBe('W37')
+    expect(displayAlarmCode('0x4A06')).toBe('0x4A06')
+    expect(displayAlarmCode('18951-other')).toBe('18951-other')
+    expect(displayAlarmCode(18699)).toBe('18699')
+  })
+})
 
 describe('parseFaultCode', () => {
   it('should parse decimal string', () => {

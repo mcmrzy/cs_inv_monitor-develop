@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -92,7 +94,9 @@ func TestSendPreparedCommandDeviceOfflineQueuesWithoutFailure(t *testing.T) {
 	}))
 	defer deviceSrv.Close()
 
-	svc := NewDeviceService(mustDeviceRepo(t, pool), nil, mustModelRepo(t, pool), nil,
+	cache := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	defer cache.Close()
+	svc := NewDeviceService(mustDeviceRepo(t, pool), cache, mustModelRepo(t, pool), nil,
 		deviceSrv.URL, "test-internal-key", pool)
 	svc.limitChecker = nil
 	svc.preconditionChecker = nil
@@ -112,6 +116,8 @@ func TestSendPreparedCommandDeviceOfflineQueuesWithoutFailure(t *testing.T) {
 		Scan(&logStatus, &result))
 	assert.Equal(t, "queued", logStatus)
 	assert.Contains(t, result, "离线")
+	assert.True(t, prepared.Queued)
+	assert.EqualValues(t, 1, cache.LLen(context.Background(), "device:cmd:queue:CTL-SN-001").Val())
 }
 
 func TestSendPreparedCommandDeviceServerFailureMarksFailed(t *testing.T) {

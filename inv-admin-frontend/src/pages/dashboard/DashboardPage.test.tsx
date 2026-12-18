@@ -44,11 +44,12 @@ describe('DashboardPage', () => {
     renderAsAdmin(<DashboardPage />)
 
     // Hero 卡片标题与 mockDashboardStats 的数值（totalDevices=120）
-    expect(await screen.findByText(/设备总数/)).toBeInTheDocument()
-    await waitFor(() => {
-      expect(screen.getByText('120')).toBeInTheDocument()
-      expect(screen.getByText(/在线率/)).toBeInTheDocument()
-    })
+    const totalLabel = await screen.findByText('设备总数')
+    const cards = totalLabel.closest('dl')!
+    expect(within(cards).getAllByRole('term')).toHaveLength(6)
+    expect(within(cards).getByText('在线设备')).toBeInTheDocument()
+    expect(within(cards).getByText('在线率')).toBeInTheDocument()
+    expect(await within(cards).findByText('120')).toBeInTheDocument()
   })
 
   it('renders chart placeholders for trend/distribution sections', async () => {
@@ -57,8 +58,10 @@ describe('DashboardPage', () => {
     })))
     renderAsAdmin(<DashboardPage />)
 
-    expect(await screen.findByTestId('echarts-mock')).toBeInTheDocument()
-    expect(screen.getByText(/近30日发电趋势/)).toBeInTheDocument()
+    const trend = screen.getByRole('heading', { name: '近30日发电趋势' }).closest('.dashboard-chart')!
+    expect(await within(trend as HTMLElement).findByTestId('echarts-mock')).toBeInTheDocument()
+    const status = screen.getByRole('region', { name: '设备状态' })
+    expect(await within(status).findByTestId('echarts-mock')).toBeInTheDocument()
   })
 
   it('renders station ranking section', async () => {

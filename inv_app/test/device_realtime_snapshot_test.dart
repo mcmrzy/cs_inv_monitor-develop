@@ -92,6 +92,24 @@ void main() {
     return tester.widget<DeviceHealthTab>(find.byType(DeviceHealthTab));
   }
 
+  testWidgets('source follows cache, cloud polling and link faults', (tester) async {
+    when(() => realtime.getLatestData('SN')).thenReturn(sample(0));
+    await open(tester);
+    expect(find.text('Cached data'), findsOneWidget);
+    completeDetail({
+      'device': {'status': 1},
+      'diagnostics': {'state': 'inverter_fault'},
+      'realtime_data': {'updated_at': time.toIso8601String(), 'output_power': 0},
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Inverter communication error'), findsOneWidget);
+    samples.add(sample(3));
+    await tester.pumpAndSettle();
+    expect(find.text('Live cloud connection'), findsOneWidget);
+    expect(find.text('Inverter communication error'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
       'explicit offline wins over status one; missing bool accepts fault two',
       (tester) async {

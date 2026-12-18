@@ -10,15 +10,16 @@ import SystemMonitorPage from './SystemMonitor'
 // 注意：不要 mock @/utils/timezone —— 页面依赖其模块级 dayjs.extend(utc)
 
 describe('SystemConfigPage', () => {
-  it('renders title with four tabs and announcement form by default', async () => {
+  it('renders title with five tabs and announcement form by default', async () => {
     renderAsAdmin(<SystemConfigPage />)
 
     expect(screen.getByText('通知与文档')).toBeInTheDocument()
     await waitFor(() => {
-      expect(document.querySelectorAll('.ant-tabs-tab').length).toBe(4)
+      expect(document.querySelectorAll('.ant-tabs-tab').length).toBe(5)
     })
     expect(screen.getByText('通知')).toBeInTheDocument()
     expect(screen.getByText('域名配置')).toBeInTheDocument()
+    expect(screen.getByText('客户端域名迁移')).toBeInTheDocument()
     expect(screen.getByText('帮助文档')).toBeInTheDocument()
     expect(screen.getByText('邮件模板')).toBeInTheDocument()
     // 默认面板：系统公告推送
@@ -215,6 +216,20 @@ describe('SystemMonitorPage', () => {
     expect(screen.getByText('系统日志')).toBeInTheDocument()
     // 大屏入口按钮
     expect(screen.getByRole('button', { name: /大屏/ })).toBeInTheDocument()
+  })
+
+  it('does not report a healthy Kafka lag or a success rate when samples are missing', async () => {
+    server.use(
+      http.get('/api/v1/system/pipeline-metrics', () =>
+        HttpResponse.json({ code: 0, data: { kafka_lag: null, message_rate: null, commands_success_rate: null, commands_sent: 0 } })),
+      http.get('/api/v1/system/pipeline-health', () =>
+        HttpResponse.json({ code: 0, data: { summary: { total_devices: 1, online_devices: 1 }, services: {} } })),
+      http.get('/api/v1/system/dlq', () =>
+        HttpResponse.json({ code: 0, data: { items: [], total: 0, page: 1, page_size: 20 } })),
+    )
+    renderAsAdmin(<SystemMonitorPage />)
+    fireEvent.click(screen.getByText('数据管道'))
+    await waitFor(() => expect(screen.getAllByText('暂无有效样本').length).toBeGreaterThanOrEqual(3))
   })
 
   it('renders system health metrics from admin system-health API', async () => {

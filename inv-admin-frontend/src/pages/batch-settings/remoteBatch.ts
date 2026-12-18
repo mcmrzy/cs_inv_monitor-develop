@@ -1,6 +1,6 @@
 import { deviceApi } from '@/services/deviceApi'
 import type { ConfigSchemaItem } from '../remote-settings/config/fields'
-import { canUseCapability, commandErrorDetail, commandReadback, getDeviceControlContext, getTaskId, type ControlCapability } from '../remote-settings/controlContract'
+import { canUseCapability, commandErrorDetail, commandReadback, findReceipt, getDeviceControlContext, getTaskId, uncertainDelivery, type ControlCapability } from '../remote-settings/controlContract'
 import type { CommandRecord, ControlState } from '../remote-settings/types'
 
 export interface BatchTarget {
@@ -18,8 +18,17 @@ export type BatchTask = {
   state: 'applied' | 'submitted' | 'failed' | 'timeout' | 'unknown' | 'not_sent'
   message?: string
   reported?: unknown
+  rejected?: boolean
 }
 export type DeviceBatchResult = { sn: string; status: 'applied' | 'failed' | 'incomplete'; tasks: BatchTask[] }
+
+// A fresh preview is safe only if the first command was rejected before dispatch
+// and no subsequent field was sent. Never replay a partially applied batch.
+export function retryableSettings(result: DeviceBatchResult) {
+  const [first, ...rest] = result.tasks
+  return !!first?.rejected && !first.taskId && first.state === 'failed' &&
+    rest.every((task) => task.state === 'not_sent' && !task.taskId)
+}
 
 export async function loadBatchTarget(sn: string): Promise<BatchTarget> {
   const apiSn = encodeURIComponent(sn)
@@ -100,7 +109,10 @@ export async function executeDeviceSettings(sn: string, changes: Record<string, 
     } catch (error) {
       const response = (error as { response?: { status?: number; data?: { code?: number } } } | undefined)?.response
       const status = response?.status === 200 ? response.data?.code : response?.status
-      task.state = typeof status === 'number' && status >= 400 && status < 500 ? 'failed' : 'unknown'
+      const delivery = uncertainDelivery(error)
+      task.taskId = delivery?.taskId
+      task.state = !delivery && typeof status === 'number' && status >= 400 && status < 500 ? 'failed' : 'unknown'
+      task.rejected = !delivery && (status === 400 || status === 403 || status === 422)
       task.message = commandErrorDetail(error)
     }
     if (!task.taskId) continue
@@ -108,8 +120,8 @@ export async function executeDeviceSettings(sn: string, changes: Record<string, 
     const deadline = Date.now() + 35_000
     while (!signal.aborted && Date.now() < deadline) {
       try {
-        const response = await deviceApi.getCommands(apiSn, { page: 1, page_size: 100 })
-        const record = (response.data?.data?.items as CommandRecord[] | undefined)?.find((item) => String(item.task_id) === task.taskId)
+        const response = await deviceApi.getCommands(apiSn, { task_id: task.taskId, page_size: 1 })
+        const record = findReceipt(response.data?.data?.items as CommandRecord[] | undefined, sn, task.taskId)
         const outcome = commandReadback(record)
         if (outcome !== 'pending') {
           task.state = outcome
@@ -121,7 +133,7 @@ export async function executeDeviceSettings(sn: string, changes: Record<string, 
       }
       if (!signal.aborted) await new Promise((resolve) => setTimeout(resolve, 1_000))
     }
-    if (task.state === 'unknown' && !signal.aborted) task.state = 'timeout'
+    if (task.state === 'unknown' && !signal.aborted && Date.now() >= deadline) task.state = 'timeout'
   }
 
   if (!signal.aborted && tasks.some((task) => task.taskId)) {

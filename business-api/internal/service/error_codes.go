@@ -7,6 +7,7 @@ const (
 	ErrUnsupportedInCurrentMode      = "UNSUPPORTED_IN_CURRENT_MODE"
 	ErrDeviceOffline                 = "DEVICE_OFFLINE"
 	ErrDeviceBusy                    = "DEVICE_BUSY"
+	ErrDeliveryUnknown               = "DELIVERY_UNKNOWN"
 	ErrRequiresStopped               = "REQUIRES_STOPPED"
 	ErrActiveFault                   = "ACTIVE_FAULT"
 	ErrBMSOffline                    = "BMS_OFFLINE"

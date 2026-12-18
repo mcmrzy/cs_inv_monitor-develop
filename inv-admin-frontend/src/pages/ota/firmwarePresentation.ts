@@ -5,7 +5,28 @@
  * 这里统一做模块名映射与遗留标签清洗。
  */
 
+import type { Firmware, FirmwareResource } from '@/types'
+
+export type RollbackResource = FirmwareResource & Pick<Firmware, 'rollout_type' | 'rollout_percent'>
+
+export function isStableRollbackTarget(
+  fw: RollbackResource, target?: string, currentVersion?: string, currentId?: number,
+): boolean {
+  const chip = normalizeFirmwareTarget(target)
+  return !!chip && normalizeFirmwareTarget(fw.target_chip) === chip
+    && fw.release_status === 'published' && fw.rollout_type === 'all' && fw.rollout_percent === 100
+    && Number.isSafeInteger(Number(fw.id)) && Number(fw.id) > 0 && Number(fw.id) !== Number(currentId)
+    && !!fw.version?.trim() && fw.version.trim() !== currentVersion?.trim()
+}
+
 export type TranslateFn = (key: string) => string
+
+export const unifiedPanelScope = 'KU-MODBUS-UNIFIED'
+
+export function firmwareModelLabel(model: string, t: TranslateFn): string {
+  if (model === unifiedPanelScope) return t('ota.unifiedPanel')
+  return model === 'PWR2KH12H1' ? '2KU (PWR2KH12H1)' : model
+}
 
 /** 模块 target → 文案 key（无芯片内部后缀） */
 const MODULE_LABEL_KEYS: Record<string, string> = {

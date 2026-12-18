@@ -500,6 +500,8 @@ func (r *ModelRepository) GetCommandPermissionCode(ctx context.Context, sn, comm
 
 // CommandCapability represents the full capability metadata of a device model command.
 type CommandCapability struct {
+	CanExecute        *bool           `json:"can_execute,omitempty"`
+	DisabledReason    string          `json:"disabled_reason,omitempty"`
 	CommandCode       string          `json:"command_code"`
 	DisplayNameKey    string          `json:"display_name"`
 	ParameterSchema   json.RawMessage `json:"parameter_schema"`
@@ -537,7 +539,7 @@ func (r *ModelRepository) GetCommandCapabilitiesByModelID(ctx context.Context, m
 	}
 	defer rows.Close()
 
-	var result []CommandCapability
+	result := make([]CommandCapability, 0)
 	for rows.Next() {
 		var cap CommandCapability
 		if err := rows.Scan(
@@ -568,8 +570,8 @@ func (r *ModelRepository) GetCommandSpec(ctx context.Context, sn, commandCode st
 		cached, cacheErr := r.rdb.Get(ctx, cacheKey).Bytes()
 		if cacheErr == nil && len(cached) > 0 {
 			var spec struct {
-				Schema  []byte `json:"schema"`
-				Enabled bool   `json:"enabled"`
+				Schema   []byte `json:"schema"`
+				Enabled  bool   `json:"enabled"`
 				PermCode string `json:"perm_code"`
 			}
 			if json.Unmarshal(cached, &spec) == nil {
@@ -643,4 +645,10 @@ func (r *ModelRepository) invalidateCommandSpecCacheByCommandCode(ctx context.Co
 			break
 		}
 	}
+}
+
+func (r *ModelRepository) ControlIdentity(ctx context.Context, sn string) (assigned, reported, firmware string, err error) {
+	err = r.db.QueryRow(ctx, `SELECT COALESCE(dm.model_code,d.model,''),COALESCE(d.reported_model,''),COALESCE(d.firmware_esp,'')
+ FROM devices d LEFT JOIN device_models dm ON dm.id=d.model_id WHERE d.sn=$1 AND d.deleted_at IS NULL`, sn).Scan(&assigned, &reported, &firmware)
+	return
 }

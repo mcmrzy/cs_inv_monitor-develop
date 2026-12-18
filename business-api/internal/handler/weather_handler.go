@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -89,61 +90,15 @@ func (h *WeatherHandler) GetStationWeather(c *gin.Context) {
 
 func (h *WeatherHandler) fetchWeatherFromOpenMeteo(lat, lng float64, tz string) (WeatherResponse, error) {
 	if lat == 0 && lng == 0 {
-		return WeatherResponse{}, fmt.Errorf("电站坐标未设置，请先设置电站位置")
+		return WeatherResponse{}, fmt.Errorf("station coordinates not set")
 	}
-
-	encodedTz := timezone.EncodeTimezoneForURL(tz)
-	url := fmt.Sprintf("%s?latitude=%.6f&longitude=%.6f&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=%s",
-		h.weatherAPI, lat, lng, encodedTz)
-
-	logger.Info("Fetching weather from Open-Meteo", zap.String("url", url))
-
-	resp, err := h.httpClient.Get(url)
+	provider := service.NewWeatherForecastProvider(h.weatherAPI, "", h.httpClient)
+	forecast, err := provider.Fetch(context.Background(), lat, lng, tz, 1)
 	if err != nil {
-		logger.Error("Open-Meteo API request failed", zap.Error(err))
 		return WeatherResponse{}, err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		logger.Error("Open-Meteo API returned non-OK status", zap.Int("status_code", resp.StatusCode))
-		return WeatherResponse{}, fmt.Errorf("weather api returned status %d", resp.StatusCode)
-	}
-
-	var result struct {
-		Current struct {
-			Temperature float64 `json:"temperature_2m"`
-			WeatherCode int     `json:"weather_code"`
-		} `json:"current"`
-		Daily struct {
-			TempMax []float64 `json:"temperature_2m_max"`
-			TempMin []float64 `json:"temperature_2m_min"`
-		} `json:"daily"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		logger.Error("Failed to parse Open-Meteo response", zap.Error(err))
-		return WeatherResponse{}, err
-	}
-
-	icon := weatherIcon(result.Current.WeatherCode)
-	desc := weatherDesc(result.Current.WeatherCode)
-	tempMin := 0.0
-	tempMax := 0.0
-	if len(result.Daily.TempMin) > 0 {
-		tempMin = result.Daily.TempMin[0]
-	}
-	if len(result.Daily.TempMax) > 0 {
-		tempMax = result.Daily.TempMax[0]
-	}
-
-	return WeatherResponse{
-		Icon:        icon,
-		Temperature: result.Current.Temperature,
-		TempMin:     tempMin,
-		TempMax:     tempMax,
-		Desc:        desc,
-	}, nil
+	day := forecast.Daily[0]
+	return WeatherResponse{Icon: weatherIcon(forecast.Current.WeatherCode), Temperature: forecast.Current.Temperature, TempMin: day.TempMin, TempMax: day.TempMax, Desc: weatherDesc(forecast.Current.WeatherCode)}, nil
 }
 
 func (h *WeatherHandler) fetchWeatherFromAmap(lat, lng float64) (WeatherResponse, error) {

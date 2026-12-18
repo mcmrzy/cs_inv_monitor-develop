@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"inv-api-server/internal/model"
+	"inv-api-server/internal/otarelease"
 	"inv-api-server/internal/repository"
 	"inv-api-server/internal/service"
 	"inv-api-server/pkg/logger"
@@ -563,16 +564,23 @@ func (h *InternalHandler) DeviceInfo(c *gin.Context) {
 	// 上报的新版本，reconcile 的「版本是否变化」判定会退化成恒假而失效。
 	oldARM, oldESP, oldDSP, oldBMS := h.deviceFirmwareVersions(ctx, req.SN)
 
+	// 首次 INFO 也应写入型号 ID。面板初次绑定时同步旧的型号文本供现有查询使用。
 	_, err := h.db.Exec(ctx, `
 		INSERT INTO devices (
-			sn, model, reported_model, manufacturer, firmware_arm, firmware_esp, firmware_dsp, firmware_bms, device_type,
+			sn, model, reported_model, model_id, manufacturer, firmware_arm, firmware_esp, firmware_dsp, firmware_bms, device_type,
 			rated_power, rated_power_w, rated_voltage, rated_freq, battery_voltage, battery_type, cell_count, temp_sensor_count,
 			phase, inverter_module, reported_hardware_version, bootloader_version, info_reported_at,
 			user_id, status, last_online_at, created_at, updated_at
 		)
-		VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, NOW(), 0, 1, NOW(), NOW(), NOW())
+		VALUES ($1, $2, $2,
+			(SELECT id FROM device_models WHERE model_code = NULLIF($2::varchar, '') AND is_active AND lifecycle_status != 'retired'),
+			$3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, NOW(), 0, 1, NOW(), NOW(), NOW())
 		ON CONFLICT (sn) DO UPDATE SET
 			reported_model = COALESCE(NULLIF(EXCLUDED.reported_model, ''), devices.reported_model),
+			model = CASE
+				WHEN devices.deleted_at IS NULL AND devices.model_id IS NULL AND EXCLUDED.model_id IS NOT NULL
+					AND EXCLUDED.model IN ('PWR2KH12H1', '3KU', '6KU', '12KU') THEN EXCLUDED.model
+				ELSE devices.model END,
 			manufacturer = COALESCE(NULLIF(EXCLUDED.manufacturer, ''), devices.manufacturer),
 			firmware_arm = COALESCE(NULLIF(EXCLUDED.firmware_arm, ''), devices.firmware_arm),
 			firmware_esp = COALESCE(NULLIF(EXCLUDED.firmware_esp, ''), devices.firmware_esp),
@@ -596,10 +604,7 @@ func (h *InternalHandler) DeviceInfo(c *gin.Context) {
 			reported_hardware_version = COALESCE(NULLIF(EXCLUDED.reported_hardware_version, ''), devices.reported_hardware_version),
 			bootloader_version = COALESCE(NULLIF(EXCLUDED.bootloader_version, ''), devices.bootloader_version),
 			info_reported_at = NOW(),
-			model_id = COALESCE(
-				devices.model_id,
-				(SELECT id FROM device_models WHERE model_code = EXCLUDED.model AND lifecycle_status != 'retired' LIMIT 1)
-			),
+			model_id = CASE WHEN devices.deleted_at IS NULL THEN COALESCE(devices.model_id, EXCLUDED.model_id) ELSE devices.model_id END,
 			status = CASE WHEN devices.status = 2 AND EXISTS (
 				SELECT 1 FROM alarms WHERE alarms.device_sn = $1 AND alarms.alarm_level = 3 AND alarms.status = 0
 			) THEN 2 ELSE 1 END,
@@ -750,6 +755,11 @@ func (h *InternalHandler) reconcileOTAStatus(ctx context.Context, sn string, fwA
 // 才读取，oldVersion 会等于 reported，"版本发生变化"这条分支恒为假，设备实际
 // 升级成功却会被下面的超时分支误判成 failed。
 func decideReconcileResult(reported, target, oldVersion string, startedAt, now time.Time) string {
+	// A 9600-baud PCS transfer can exceed five minutes. Generic device info
+	// cannot prove both register versions or PCS status. Await the task receipt.
+	if otarelease.CVTEVersion(target) {
+		return ""
+	}
 	if reported != "" && target != "" && matchFirmwareVersion(reported, target) {
 		return "success"
 	}
@@ -1057,6 +1067,9 @@ type internalDeviceCmdResultRequest struct {
 	ResultCode       *int            `json:"result_code"`       // V2.1：拒绝码数值（err），见协议 11.4
 	AppliedArgs      json.RawMessage `json:"applied_args"`      // V2.1：ARM 实际采纳的参数值
 	ReportedRevision *uint64         `json:"reported_revision"` // V2.1：命令生效后最新 CtrlParamAlterTime
+	SubmittedArgs    json.RawMessage `json:"submitted_args"`
+	DesiredRevision  *uint64         `json:"desired_revision"`
+	Err              *int            `json:"err"` // flat MQTT forwarding path
 }
 
 func (h *InternalHandler) DeviceCmdResult(c *gin.Context) {
@@ -1073,19 +1086,22 @@ func (h *InternalHandler) DeviceCmdResult(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	// 确定状态
-	status := "success"
-	switch req.Stage {
-	case "acknowledged":
-		status = "acknowledged"
-	case "executing":
-		status = "executing"
+	if req.ResultCode == nil {
+		req.ResultCode = req.Err
 	}
-	// 设备回执的 result 可能为大写（OK/Success），状态判断须大小写不敏感，
-	// 否则 result=OK 的查询/设置命令会被误标为 failed（不影响 reported 入库，但记录不准）。
-	if req.Stage != "acknowledged" && req.Stage != "executing" && !req.Success &&
-		!strings.EqualFold(req.Result, "ok") && !strings.EqualFold(req.Result, "success") {
-		status = "failed"
+	req.Stage = strings.ToLower(strings.TrimSpace(req.Stage))
+	status, err := commandResultStatus(req.Stage, req.Result, req.Success, req.ResultCode)
+	if err != nil {
+		response.Error(c, 400, err.Error())
+		return
+	}
+	if status == "ignored" || strings.EqualFold(req.Code, "IDEMPOTENCY_CONFLICT") {
+		logger.Warn("Conflicting command retry ignored", zap.String("sn", req.SN), zap.String("task_id", req.TaskID))
+		response.Success(c, gin.H{"status": "ignored"})
+		return
+	}
+	if status == "submitted" && req.Message == "" {
+		req.Message = "已保存并提交，DSP生效未确认"
 	}
 
 	// V2.1 命令闭环：result_code 数值优先于旧字符串 code；applied_args/reported_revision 合并进 response_data
@@ -1098,41 +1114,31 @@ func (h *InternalHandler) DeviceCmdResult(c *gin.Context) {
 		responseData = mergeCmdResultData(req.Data, req.AppliedArgs, req.ReportedRevision)
 	}
 
-	// 更新命令日志（通过 task_id 匹配）
+	// Preserve stage and submission evidence without relabelling it as applied.
+	responseData = mergeCommandStageData(responseData, req.Stage, req.SubmittedArgs, req.DesiredRevision)
+	changed := true
 	if req.TaskID != "" {
-		_, err := h.db.Exec(ctx, `
-			UPDATE device_cmd_logs
-			SET status = $2, result = $3, message = $4, data = $5::jsonb
-			WHERE task_id = $1
-		`, req.TaskID, status, req.Result, req.Message, responseData)
+		var updated int64
+		err := h.db.QueryRow(ctx, updateCommandResultSQL, req.TaskID, status, req.Result,
+			req.Message, responseData, req.SN, commandResultPredecessors(status, req.Stage), resultCodeStr,
+			status == "acknowledged", commandResultTerminal(status), explicitCommandOutcome(status, req.Stage)).Scan(&updated)
 		if err != nil {
-			logger.Error("DeviceCmdResult update failed",
-				zap.String("sn", req.SN), zap.String("task_id", req.TaskID), zap.Error(err))
+			response.Error(c, 500, "update command lifecycle failed")
+			return
 		}
-		// 注意：status 参数不可在 CASE WHEN 中复用（SET 列推断 varchar 与字面量比较推断
-		// text 冲突，服务器报 SQLSTATE 42P08），状态时间戳改用独立布尔参数控制。
-		_, err = h.db.Exec(ctx, `
-			UPDATE device_commands SET status=$2,result_code=COALESCE(NULLIF($3,''),result_code),
-				result_message=$4,response_data=COALESCE($5::jsonb,'[]'::jsonb),
-				acknowledged_at=CASE WHEN $6 THEN NOW() ELSE acknowledged_at END,
-				completed_at=CASE WHEN $7 THEN NOW() ELSE completed_at END
-			WHERE task_id::text=$1
-		`, req.TaskID, status, resultCodeStr, req.Message, responseData,
-			status == "acknowledged", status == "success" || status == "failed")
-		if err != nil {
-			logger.Error("Device command lifecycle update failed", zap.String("task_id", req.TaskID), zap.Error(err))
-		}
+		changed = updated > 0
 	} else {
-		// 兼容旧格式：没有 task_id，插入新记录
 		if _, err := h.db.Exec(ctx, `
-			INSERT INTO device_cmd_logs (device_sn, cmd, result, message, status, sent_at)
-			VALUES ($1, $2, $3, $4, $5,
-				CASE WHEN $6 > 0 THEN TO_TIMESTAMP($6) ELSE NOW() END
-			)
-		`, req.SN, req.Cmd, req.Result, req.Message, status, req.Timestamp); err != nil {
-			logger.Warn("DeviceCmdResult: failed to insert cmd log",
-				zap.String("sn", req.SN), zap.String("cmd", req.Cmd), zap.Error(err))
+			INSERT INTO device_cmd_logs (device_sn, cmd, result, message, status, sent_at, data)
+			VALUES ($1,$2,$3,$4,$5,CASE WHEN $6 > 0 THEN TO_TIMESTAMP($6) ELSE NOW() END,$7::jsonb)
+		`, req.SN, req.Cmd, req.Result, req.Message, status, req.Timestamp, responseData); err != nil {
+			response.Error(c, 500, "insert command result failed")
+			return
 		}
+	}
+	if !changed {
+		response.Success(c, gin.H{"status": "ignored"})
+		return
 	}
 
 	// 插入命令结果通知
@@ -1143,13 +1149,8 @@ func (h *InternalHandler) DeviceCmdResult(c *gin.Context) {
 		h.debugService.HandleCommandResult(ctx, req.TaskID, status, req.Message)
 	}
 
-	if userID > 0 {
-		notifyTitle := "控制指令执行成功"
-		notifyContent := fmt.Sprintf("设备 %s 执行「%s」指令成功", req.SN, req.Cmd)
-		if status == "failed" {
-			notifyTitle = "控制指令执行失败"
-			notifyContent = fmt.Sprintf("设备 %s 执行「%s」指令失败: %s", req.SN, req.Cmd, req.Message)
-		}
+	if userID > 0 && commandResultTerminal(status) {
+		notifyTitle, notifyContent := commandNotification(status, req.Stage, req.SN, req.Cmd, req.Message)
 		_ = h.insertNotification(ctx, req.SN, stationID, userID, "cmd_result", notifyTitle, notifyContent)
 	}
 
@@ -2739,6 +2740,9 @@ func (h *InternalHandler) GetAlarmEvents(c *gin.Context) {
 			"data_hash":    dataHash,
 			"created_at":   createdAt,
 			"raw_data":     rawDataVal,
+		}
+		if name := modbusPanelAlarmEventName(source, code); name != "" {
+			item["fault_message"] = name
 		}
 		if stationID.Valid {
 			item["station_id"] = stationID.Int64

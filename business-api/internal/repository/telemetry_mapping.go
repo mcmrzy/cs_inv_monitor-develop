@@ -97,7 +97,7 @@ func bmsHistoryProjectionSQL() string {
 		}
 		parts = append(parts, fmt.Sprintf(`'%s', COALESCE(NULLIF(to_jsonb(t)->'%s', 'null'::jsonb), to_jsonb(%s))`, f.target, f.target, value))
 	}
-	return `CASE WHEN t.bms_summary->>'layout'='0' AND t.bms_summary->>'bms_online'='1' THEN jsonb_strip_nulls(jsonb_build_object(` + strings.Join(parts, ",") + `)) ELSE '{}'::jsonb END`
+	return `CASE WHEN t.bms_summary->>'layout' IN ('0','1') AND t.bms_summary->>'bms_online'='1' THEN jsonb_strip_nulls(jsonb_build_object(` + strings.Join(parts, ",") + `)) ELSE '{}'::jsonb END`
 }
 
 func historicalV3PowerSQL(word string) string {

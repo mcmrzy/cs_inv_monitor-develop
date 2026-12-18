@@ -46,10 +46,10 @@ func (h *DeviceHandler) Control(c *gin.Context) {
 		var cmdErr *service.CommandError
 		if errors.As(err, &cmdErr) {
 			c.JSON(cmdErr.StatusCode, gin.H{
-				"code":           cmdErr.StatusCode,
-				"message":        cmdErr.Error(),
-				"reject_code":    cmdErr.Code,
-				"reject_detail":  cmdErr.Message,
+				"code":          cmdErr.StatusCode,
+				"message":       cmdErr.Error(),
+				"reject_code":   cmdErr.Code,
+				"reject_detail": cmdErr.Message,
 			})
 			return
 		}
@@ -64,10 +64,8 @@ func (h *DeviceHandler) Control(c *gin.Context) {
 		var cmdErr *service.CommandError
 		if errors.As(err, &cmdErr) {
 			c.JSON(cmdErr.StatusCode, gin.H{
-				"code":           cmdErr.StatusCode,
-				"message":        cmdErr.Error(),
-				"reject_code":    cmdErr.Code,
-				"reject_detail":  cmdErr.Message,
+				"code": cmdErr.StatusCode, "message": cmdErr.Error(), "reject_code": cmdErr.Code,
+				"reject_detail": cmdErr.Message, "task_id": taskID,
 			})
 			return
 		}
@@ -78,7 +76,11 @@ func (h *DeviceHandler) Control(c *gin.Context) {
 	// 记录审计日志
 	h.logDeviceAudit(c, "command", sn, fmt.Sprintf(`{"sn":"%s","command":"%s"}`, sn, req.Command))
 
-	response.SuccessWithMessage(c, "command sent", gin.H{"task_id": taskID})
+	if prepared.Queued {
+		response.SuccessWithMessage(c, "command queued", gin.H{"task_id": taskID, "status": "queued"})
+		return
+	}
+	response.SuccessWithMessage(c, "command sent", gin.H{"task_id": taskID, "status": "sent"})
 }
 
 // GetControlFields returns the control field definitions for a device's model.
@@ -112,7 +114,7 @@ func (h *DeviceHandler) GetControlCapabilities(c *gin.Context) {
 		return
 	}
 
-	caps, err := h.deviceService.GetControlCapabilitiesBySN(c.Request.Context(), sn)
+	caps, err := h.deviceService.DeviceCommandAccess(c.Request.Context(), sn, userID, isAdmin)
 	if err != nil {
 		response.Error(c, 500, "查询控制能力失败")
 		return
@@ -157,7 +159,10 @@ func (h *DeviceHandler) GetCommands(c *gin.Context) {
 		pageSize = 100
 	}
 
-	commands, total, err := h.deviceService.GetCommandHistory(c.Request.Context(), sn, page, pageSize)
+	if page < 1 {
+		page = 1
+	}
+	commands, total, err := h.deviceService.GetCommandHistory(c.Request.Context(), sn, page, pageSize, c.Query("task_id"))
 	if err != nil {
 		response.Error(c, 500, "get commands failed")
 		return
@@ -192,33 +197,33 @@ func (h *DeviceHandler) BatchControl(c *gin.Context) {
 
 	results := make(map[string]string)
 	taskIDs := make(map[string]string)
+	retryable := make(map[string]bool)
+	ctx := c.Request.Context()
 	for _, sn := range req.SNs {
-		if !isAdmin && !h.deviceService.HasControlPermission(c.Request.Context(), userID, sn) {
-			results[sn] = "permission denied"
+		if _, seen := retryable[sn]; seen {
 			continue
 		}
-
-		if err := h.deviceService.ValidateControlCommand(c.Request.Context(), sn, req.Command); err != nil {
-			results[sn] = "命令校验失败"
-			continue
-		}
-
-		if !isAdmin {
-			if err := h.deviceService.CheckCommandPermission(c.Request.Context(), userID, sn, req.Command); err != nil {
-				results[sn] = err.Error()
-				continue
-			}
-		}
-
-		taskID, err := h.deviceService.SendCommand(c.Request.Context(), sn, req.Command, req.Params)
+		retryable[sn] = true
+		// Use exactly the single-device validation path for every batch member.
+		prepared, err := h.deviceService.ValidateAndPrepareCommand(ctx, userID, sn, req.Command, req.Params, isAdmin)
 		if err != nil {
 			results[sn] = err.Error()
 			continue
 		}
-
+		retryable[sn] = false
+		taskID, err := h.deviceService.SendPreparedCommand(ctx, sn, prepared)
+		if err != nil {
+			results[sn] = err.Error()
+			if taskID != "" {
+				taskIDs[sn] = taskID
+			}
+			continue
+		}
 		results[sn] = "sent"
+		if prepared.Queued {
+			results[sn] = "queued"
+		}
 		taskIDs[sn] = taskID
 	}
-
-	response.Success(c, gin.H{"results": results, "task_ids": taskIDs})
+	response.Success(c, gin.H{"results": results, "task_ids": taskIDs, "retryable": retryable})
 }

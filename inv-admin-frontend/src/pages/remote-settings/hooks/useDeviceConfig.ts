@@ -15,12 +15,13 @@ import useAuthStore from '@/stores/authStore'
 import type { ConfigSchemaItem } from '../config/fields'
 import { normalizeIncoming, resolveFieldMeta, type ResolvedFieldMeta } from '../config/conversion'
 import type { CommandRecord, ControlState } from '../types'
-import { canUseCapability, commandErrorDetail, commandReadback, getAcOutputState, getTaskId, type ControlCapability } from '../controlContract'
-import { freshRealtime, toRtEnvelope } from '../../device-detail/energyUtils'
+import { canUseCapability, commandErrorDetail, commandReadback, findReceipt, getAcOutputState, type ControlCapability } from '../controlContract'
+import { sendTrackedCommand } from '../trackedCommand'
+import { controlRealtime, toRtEnvelope } from '../../device-detail/energyUtils'
 
 type PowerCommand = 'ac_on' | 'ac_off'
 
-export function useDeviceConfig(sn: string, online: boolean) {
+export function useDeviceConfig(sn: string, online: boolean, modbus = false) {
   const apiSn = encodeURIComponent(sn)
   const { t } = useTranslation()
   const { message, modal } = App.useApp()
@@ -29,6 +30,7 @@ export function useDeviceConfig(sn: string, online: boolean) {
   const onlineRef = useRef(online)
   useEffect(() => { onlineRef.current = online }, [online])
   const [sendingKey, setSendingKey] = useState<string | null>(null)
+  const [probing, setProbing] = useState(false)
   const [reading, setReading] = useState(false)
   const [writeRequest, setWriteRequest] = useState<{ taskId: string; deadline: number; power: boolean } | null>(null)
   const [readRequest, setReadRequest] = useState<{ taskId: string; baselineTime: number; deadline: number } | null>(null)
@@ -76,9 +78,11 @@ export function useDeviceConfig(sn: string, online: boolean) {
     enabled: showPower && online,
     refetchInterval: 5_000,
   })
-  const outputOn = online && !realtimeError ? getAcOutputState(freshRealtime(realtime)) : undefined
+  const outputOn = online && !realtimeError ? getAcOutputState(controlRealtime(realtime), modbus) : undefined
   const powerCommand: PowerCommand | undefined = outputOn === undefined ? undefined : outputOn ? 'ac_off' : 'ac_on'
   const powerCommandRef = useRef(powerCommand)
+  const sampleRef = useRef(realtime)
+  useEffect(() => { sampleRef.current = realtime }, [realtime])
   useEffect(() => { powerCommandRef.current = powerCommand }, [powerCommand])
 
   const { data: controlState, isLoading: stateLoading, error: stateError, refetch: refetchState } = useQuery({
@@ -88,16 +92,32 @@ export function useDeviceConfig(sn: string, online: boolean) {
     refetchIntervalInBackground: reading,
   })
 
+  const taskId = writeRequest?.taskId ?? readRequest?.taskId
   const { data: history, refetch: refetchHistory } = useQuery({
     queryKey: ['device-commands', sn],
-    queryFn: () =>
-      deviceApi.getCommands(apiSn, { page: 1, page_size: 100 }).then((r) => {
-        const d = (r as any).data?.data ?? (r as any).data
-        return (d?.items ?? (Array.isArray(d) ? d : [])) as CommandRecord[]
-      }),
-    refetchInterval: reading || sendingKey ? 1_000 : 10_000,
-    refetchIntervalInBackground: Boolean(reading || sendingKey),
+    queryFn: async () => {
+      const response = await deviceApi.getCommands(apiSn, { page: 1, page_size: 10 })
+      const data = response.data?.data ?? response.data
+      return (data?.items ?? (Array.isArray(data) ? data : [])) as CommandRecord[]
+    },
+    refetchInterval: taskId ? false : 10_000,
   })
+  const { data: receipt } = useQuery({
+    queryKey: ['device-receipt', sn, taskId],
+    enabled: !!taskId,
+    queryFn: async () => {
+      const response = await deviceApi.getCommands(apiSn, { task_id: taskId, page_size: 1 })
+      const records = response.data?.data?.items as CommandRecord[] | undefined
+      return findReceipt(records, sn, taskId) ?? null
+    },
+    refetchInterval: 1_000,
+  })
+  // Keep the completed task visible even after its dedicated poll stops.
+  useEffect(() => {
+    if (!receipt || String(receipt.task_id) !== taskId) return
+    queryClient.setQueryData<CommandRecord[]>(['device-commands', sn], (previous = []) =>
+      [receipt, ...previous.filter((row) => String(row.task_id) !== taskId)].slice(0, 10))
+  }, [receipt, queryClient, sn, taskId])
 
   const schemaMap = useMemo(() => {
     const m = new Map<string, ConfigSchemaItem>()
@@ -123,8 +143,8 @@ export function useDeviceConfig(sn: string, online: boolean) {
   // reported_revision 在参数不变时也不变，不能用它判断本次读取是否完成。
   useEffect(() => {
     if (!readRequest) return
-    const record = history?.find((item) => String(item.task_id) === readRequest.taskId)
-    if (commandReadback(record) === 'failed') {
+    const record = receipt ?? undefined
+    if (['failed', 'timeout'].includes(commandReadback(record))) {
       setReadRequest(null)
       setReading(false)
       readBusy.current = false
@@ -146,9 +166,50 @@ export function useDeviceConfig(sn: string, online: boolean) {
       message.warning(t('remote.readTimeout'))
     }, Math.max(0, readRequest.deadline - Date.now()))
     return () => clearTimeout(timer)
-  }, [readRequest, controlState?.reported_at, hasReportedConfig, history, message, t])
+  }, [readRequest, controlState?.reported_at, hasReportedConfig, receipt, message, t])
 
-  const canRead = online && !capabilitiesError && !sendingKey &&
+  const canProbe = modbus && online && !capabilitiesError && !reading && !sendingKey && !probing &&
+    canUseCapability(capabilityMap.get('query_info'), hasPermission)
+  const probe = useCallback(async () => {
+    if (readBusy.current || writeBusy.current || !canProbe) return
+    const generation = ++readGeneration.current
+    readBusy.current = true
+    setProbing(true)
+    const detail = async () => {
+      const res = await deviceApi.getDeviceBySn(apiSn)
+      const data = res.data?.data
+      const device = data?.device ?? data
+      if (device?.sn !== sn) throw new Error(t('remote.noDevice'))
+      return { data, time: Date.parse(device.info_reported_at ?? '') || 0 }
+    }
+    try {
+      const before = await detail()
+      if (generation !== readGeneration.current || !onlineRef.current) return
+      await deviceApi.sendCommand(apiSn, { command: 'query_info', params: {} })
+      const deadline = Date.now() + 20000
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+        if (generation !== readGeneration.current || !onlineRef.current) return
+        const after = await detail()
+        if (generation !== readGeneration.current) return
+        if (after.time <= before.time) continue
+        queryClient.setQueryData(queryKeys.devices.detail(sn), after.data)
+        await Promise.all([refetchCapabilities({ throwOnError: true }), refetchSchema(), refetchHistory(), refetchState()])
+        if (generation === readGeneration.current) message.info(t('remote.infoRefreshed'))
+        return
+      }
+      message.warning(t('remote.infoTimeout'))
+    } catch (err) {
+      if (generation === readGeneration.current) message.error(commandErrorDetail(err) || t('remote.commandFailed'))
+    } finally {
+      if (generation === readGeneration.current) {
+        readBusy.current = false
+        setProbing(false)
+      }
+    }
+  }, [apiSn, sn, canProbe, queryClient, refetchCapabilities, refetchSchema, refetchHistory, refetchState, message, t])
+
+  const canRead = online && !probing && !capabilitiesError && !sendingKey &&
     canUseCapability(capabilityMap.get('query_config'), hasPermission)
 
   const readCurrent = useCallback(async () => {
@@ -166,9 +227,8 @@ export function useDeviceConfig(sn: string, online: boolean) {
         setReading(false)
         return
       }
-      const response = await deviceApi.sendCommand(apiSn, { command: 'query_config', params: {} })
+      const { taskId, uncertain } = await sendTrackedCommand(apiSn, 'query_config', {})
       if (generation !== readGeneration.current) return
-      const taskId = getTaskId(response.data?.data)
       if (!taskId) {
         readBusy.current = false
         setReading(false)
@@ -177,13 +237,13 @@ export function useDeviceConfig(sn: string, online: boolean) {
         void refetchHistory()
         return
       }
+      if (uncertain) message.warning(t('remote.deliveryTracking', { taskId }))
       setReadRequest({
         taskId,
         baselineTime: Number.isFinite(baselineTime) ? baselineTime : -Infinity,
         deadline: Date.now() + 30_000,
       })
       void refetchState()
-      void refetchHistory()
     } catch (err) {
       if (generation !== readGeneration.current) return
       readBusy.current = false
@@ -237,9 +297,17 @@ export function useDeviceConfig(sn: string, online: boolean) {
     [t],
   )
 
+  const mode = reported.set_modbus_battery_mode ?? reported.set_modbus_3ku_battery_mode
+  const lead = modbus && (mode != null ? [0, 1].includes(Number(mode)) : [1, 2].includes(Number(reported.set_battery_type)))
+  const fixed = useCallback((key: string) => lead && [
+    'set_modbus_battery_cv_voltage', 'set_modbus_battery_float_voltage',
+    'set_modbus_battery_shutdown_voltage', 'set_modbus_battery_low_alarm_voltage',
+  ].includes(key), [lead])
+
   /** visibility 联动判定 */
   const isVisible = useCallback(
     (meta: ResolvedFieldMeta): boolean => {
+      if (lead && ['set_soc_back_utl', 'set_soc_back_bat', 'set_soc_cutoff'].includes(meta.paramKey)) return false
       const v = meta.visibility
       if (!v?.param) return true
       const cur = reported[v.param]
@@ -250,13 +318,13 @@ export function useDeviceConfig(sn: string, online: boolean) {
       if (v.ne !== undefined) return num !== v.ne
       return true
     },
-    [reported],
+    [reported, lead],
   )
 
   useEffect(() => {
     if (!writeRequest) return
-    const record = history?.find((item) => String(item.task_id) === writeRequest.taskId)
-    const outcome = commandReadback(record, writeRequest.power)
+    const record = receipt ?? undefined
+    const outcome = commandReadback(record)
     if (outcome !== 'pending') {
       setWriteRequest(null)
       setSendingKey(null)
@@ -264,6 +332,8 @@ export function useDeviceConfig(sn: string, online: boolean) {
       if (outcome === 'applied') {
         message.success(t('remote.readbackVerified'))
       } else if (outcome === 'submitted') message.warning(t('remote.readbackUnconfirmed'))
+      else if (outcome === 'unknown') message.warning(t('remote.executionUnknown'))
+      else if (outcome === 'timeout') message.warning(t('remote.readbackTimeout'))
       else message.error(record?.result_message || t('remote.commandFailed'))
       void refetchState()
       if (writeRequest.power && onlineRef.current) void refetchRealtime()
@@ -278,22 +348,25 @@ export function useDeviceConfig(sn: string, online: boolean) {
       if (writeRequest.power && onlineRef.current) void refetchRealtime()
     }, Math.max(0, writeRequest.deadline - Date.now()))
     return () => clearTimeout(timer)
-  }, [writeRequest, history, message, t, refetchState, refetchRealtime])
+  }, [writeRequest, receipt, message, t, refetchState, refetchRealtime])
 
   /** 参数是否可编辑（后端 permission_code 校验） */
-  const canEdit = useCallback(
+  const editable = useCallback(
     (paramKey: string): boolean => {
       const schema = schemaMap.get(paramKey)
-      return online && !capabilitiesError && !reading && sendingKey === null && Boolean(schema) && !schema?.catalog_access &&
+      return online && !capabilitiesError && !fixed(paramKey) && isVisible(getMeta(paramKey)) && Boolean(schema) && !schema?.catalog_access &&
         canUseCapability(capabilityMap.get(paramKey), hasPermission, schema?.permission_code)
     },
-    [schemaMap, hasPermission, capabilityMap, capabilitiesError, online, reading, sendingKey],
+    [schemaMap, hasPermission, capabilityMap, capabilitiesError, online, fixed, isVisible, getMeta],
   )
 
+  const canEdit = useCallback((key: string) => !reading && !probing && sendingKey === null && editable(key),
+    [editable, reading, probing, sendingKey])
+
   const canSendPower = useCallback((command: PowerCommand) => {
-    return command === powerCommand && online && !capabilitiesError && !reading && sendingKey === null &&
+    return command === powerCommand && !probing && online && !capabilitiesError && !reading && sendingKey === null &&
       canUseCapability(capabilityMap.get(command), hasPermission)
-  }, [powerCommand, online, reading, sendingKey, capabilitiesError, capabilityMap, hasPermission])
+  }, [powerCommand, online, probing, reading, sendingKey, capabilitiesError, capabilityMap, hasPermission])
 
   /** desired 与 reported 是否一致（用于同步徽标） */
   const isSynced = useCallback(
@@ -310,11 +383,19 @@ export function useDeviceConfig(sn: string, online: boolean) {
     [desired, reported, schemaMap],
   )
 
+  // A modal may stay open while permissions or controller capabilities change.
+  const accessRef = useRef({ canEdit, canSendPower })
+  useEffect(() => { accessRef.current = { canEdit, canSendPower } }, [canEdit, canSendPower])
+
   const doSend = useCallback(
     (command: string, physical?: number) => {
       if (!onlineRef.current || writeBusy.current || readBusy.current) return
       const power = command === 'ac_on' || command === 'ac_off'
-      if (power ? powerCommandRef.current !== command || !canSendPower(command) : !canEdit(command)) {
+      if (power && !controlRealtime(sampleRef.current)) {
+        message.warning(t('dev.disabled.stale_telemetry'))
+        return
+      }
+      if (power ? powerCommandRef.current !== command || !accessRef.current.canSendPower(command) : !accessRef.current.canEdit(command)) {
         message.error(`${t('remote.commandSendFailed')}: ${t('remote.commandNotAllowed')}`)
         return
       }
@@ -323,11 +404,9 @@ export function useDeviceConfig(sn: string, online: boolean) {
       let waitingForReadback = false
       setSendingKey(command)
       const value = getMeta(command).kind === 'boolean' ? Boolean(physical) : physical
-      deviceApi
-        .sendCommand(apiSn, { command, params: power ? {} : { value } })
-        .then((response) => {
+      sendTrackedCommand(apiSn, command, power ? {} : { value })
+        .then(({ taskId, uncertain }) => {
           if (generation !== readGeneration.current) return
-          const taskId = getTaskId(response.data?.data)
           if (!taskId) {
             message.warning(t('remote.taskIdMissing'))
             void refetchHistory()
@@ -335,9 +414,9 @@ export function useDeviceConfig(sn: string, online: boolean) {
           }
           waitingForReadback = true
           setWriteRequest({ taskId, deadline: Date.now() + 35_000, power })
-          message.info(t('remote.commandTrackingTask', { taskId }))
+          if (uncertain) message.warning(t('remote.deliveryTracking', { taskId }))
+          else message.info(t('remote.commandTrackingTask', { taskId }))
           void queryClient.invalidateQueries({ queryKey: queryKeys.devices.controlState(sn) })
-          void refetchHistory()
         })
         .catch((err) => {
           if (generation !== readGeneration.current) return
@@ -351,7 +430,7 @@ export function useDeviceConfig(sn: string, online: boolean) {
           }
         })
     },
-    [apiSn, sn, message, t, queryClient, refetchHistory, canEdit, canSendPower, getMeta],
+    [apiSn, sn, message, t, queryClient, refetchHistory, getMeta],
   )
 
   /** 下发工程单位值；confirm 字段弹二次确认（沿用现有确认逻辑） */
@@ -361,6 +440,7 @@ export function useDeviceConfig(sn: string, online: boolean) {
         message.warning(t('remote.paramRequired'))
         return
       }
+      const generation = readGeneration.current
       modal.confirm({
           title: t('remote.confirmSettings'),
           content: t('remote.confirmDeviceSetting', { sn, cmd: fieldLabel(meta.paramKey) }) + ' ' + t('remote.linkedChange', {
@@ -374,7 +454,7 @@ export function useDeviceConfig(sn: string, online: boolean) {
           okText: t('remote.confirmExecute'),
           cancelText: t('remote.cancel'),
           okButtonProps: { danger: true },
-          onOk: () => doSend(meta.paramKey, physical),
+          onOk: () => { if (generation === readGeneration.current) doSend(meta.paramKey, physical) },
       })
     },
     [sn, modal, message, t, fieldLabel, doSend, getEditValue],
@@ -395,6 +475,10 @@ export function useDeviceConfig(sn: string, online: boolean) {
 
   return {
     showPower,
+    powerDisabledReason: powerCommand ? capabilityMap.get(powerCommand)?.disabled_reason :
+      !showPower ? capabilityMap.get('ac_on')?.disabled_reason ?? capabilityMap.get('ac_off')?.disabled_reason : undefined,
+    disabledReason: (key: string) => capabilityMap.get(key)?.disabled_reason,
+    canProbe, probe, probing, fixed, lead,
     powerCommand,
     canSendPower,
     sendPower,
@@ -424,7 +508,7 @@ export function useDeviceConfig(sn: string, online: boolean) {
     fieldLabel,
     enumLabel,
     isVisible,
-    canEdit,
+    canEdit, editable,
     isSynced,
     sendValue,
     refetchAll: () => {

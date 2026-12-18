@@ -4,7 +4,10 @@ import 'package:flutter/foundation.dart';
 import 'package:inv_app/core/services/ble/ble_adapter.dart';
 import 'package:inv_app/core/services/ble/ble_device_manager.dart';
 import 'package:inv_app/core/services/ble/ble_polling_service.dart';
+import 'package:inv_app/core/services/ble/panel_companion.dart';
 import 'package:inv_app/core/services/storage_service.dart';
+
+import 'ios_ble_reconnect.dart';
 
 /// 扫描发现的本地设备候选（场景 B，设计文档 §3.2）
 class BleDiscoveredDevice {
@@ -38,6 +41,17 @@ class BleDirectService {
   final BleDeviceManager manager;
   final BlePollingService polling;
   final StorageServiceLike storage;
+  late final _iosReconnect = IosBleReconnect(manager);
+
+  Future<void> refreshIosAutoConnect() async {
+    if (!isIosBle || storage is! StorageService) return;
+    final selected = _enabled && !_suspended && _autoConnect
+        ? await (storage as StorageService).getDirectConnectedDevices()
+        : const <String>{};
+    await _iosReconnect.synchronize(
+      _enabled && !_suspended && _autoConnect ? selected : const {},
+    );
+  }
 
   static const Duration _rescanInterval = Duration(seconds: 30);
 
@@ -95,12 +109,14 @@ class BleDirectService {
   Future<void> setAutoConnect(bool value) async {
     if (value == _autoConnect) return;
     _autoConnect = value;
+    await PanelCompanion.setEnabled(_enabled && value);
     if (!_enabled) return;
     if (value) {
       await manager.startAutoConnect();
     } else {
       await manager.stopAutoConnect();
     }
+    await refreshIosAutoConnect();
   }
 
   /// 手动触发一次扫描（UI「重新扫描」）
@@ -116,6 +132,7 @@ class BleDirectService {
   Future<void> suspendForProvisioning() async {
     if (!_enabled || _suspended) return;
     _suspended = true;
+    await refreshIosAutoConnect();
     _scanTimer?.cancel();
     _scanTimer = null;
     await _scanSub?.cancel();
@@ -140,6 +157,7 @@ class BleDirectService {
         }
       }
     }
+    await refreshIosAutoConnect();
     polling.start();
     _startScanLoop();
   }
@@ -151,6 +169,7 @@ class BleDirectService {
   /// 与 [setEnabled(false)] 不同，本方法忽略 _enabled 守卫。
   Future<void> forceReleaseResources() async {
     _enabled = false;
+    await PanelCompanion.setEnabled(false);
     _suspended = false;
     _scanTimer?.cancel();
     _scanTimer = null;
@@ -160,6 +179,7 @@ class BleDirectService {
     polling.stop();
     await manager.stopAutoConnect();
     await manager.disconnectAll();
+    await refreshIosAutoConnect();
     // 不改持久化状态：调用方（登出清理）不需要修改用户的 BLE 直连开关偏好
   }
 
@@ -172,10 +192,12 @@ class BleDirectService {
     _enabledController.add(true);
     await storage.saveIsBleDirectEnabled(true);
     _autoConnect = await storage.getIsBleAutoConnect();
+    await PanelCompanion.setEnabled(_autoConnect);
 
     if (_autoConnect) {
       await manager.startAutoConnect();
     }
+    await refreshIosAutoConnect();
     polling.start();
     _startScanLoop();
   }
@@ -184,6 +206,7 @@ class BleDirectService {
     _enabled = false;
     _suspended = false;
     _enabledController.add(false);
+    await PanelCompanion.setEnabled(false);
     _scanTimer?.cancel();
     _scanTimer = null;
     await _scanSub?.cancel();
@@ -192,6 +215,7 @@ class BleDirectService {
     polling.stop();
     await manager.stopAutoConnect();
     await manager.disconnectAll();
+    await refreshIosAutoConnect();
     await storage.saveIsBleDirectEnabled(false);
   }
 
@@ -208,10 +232,12 @@ class BleDirectService {
     await _scanSub?.cancel();
     _scanSub = null;
     await adapter.stopScan();
-    _scanSub = adapter.scan(
+    _scanSub = adapter
+        .scan(
       serviceUuids: BleCtProtocol.scanServiceUuids,
       timeout: const Duration(seconds: 15),
-    ).listen(
+    )
+        .listen(
       (result) {
         if (!_enabled || _suspended) return;
         final device = BleDiscoveredDevice(
@@ -222,15 +248,47 @@ class BleDirectService {
         _scanResults[result.macAddress] = device;
         _scanResultsController.add(scanResults);
         // 已连接会话忽略；未绑定候选交由 UI 确认（场景 B）
-        if (manager.sessionOf(result.macAddress) != null) return;
+        final session = manager.sessionOf(result.macAddress);
+        if (session != null && session.state != BleDeviceState.disconnected) {
+          return;
+        }
         _unboundController.add(device);
         // 自动连接由本轮发现扫描统一驱动，不再另起 startScan
-        unawaited(manager.tryAutoConnect(result));
+        unawaited(_reconnectSelected(result));
       },
       onError: (Object e) {
         if (kDebugMode) debugPrint('[BleDirect] scan error: $e');
       },
     );
+  }
+
+  Future<void> _reconnectSelected(BleScanResult result) async {
+    if (!_enabled ||
+        _suspended ||
+        !_autoConnect ||
+        _iosReconnect.owns(result.macAddress)) {
+      return;
+    }
+    try {
+      final store = storage;
+      if (store is StorageService &&
+          (await store.getDirectConnectedDevices())
+              .contains(result.macAddress)) {
+        if (_enabled && !_suspended && _autoConnect) {
+          await manager.connectDevice(result.macAddress, autoReconnect: true);
+          await refreshIosAutoConnect();
+        }
+      } else {
+        await manager.tryAutoConnect(result);
+      }
+      if (_enabled &&
+          !_suspended &&
+          manager.sessionOf(result.macAddress)?.state == BleDeviceState.ready) {
+        _scanResultsController.add(scanResults);
+      }
+    } catch (error) {
+      if (kDebugMode) debugPrint('[BleDirect] local reconnect failed: $error');
+    }
   }
 
   /// 从持久化存储恢复开关状态（App 启动时调用）

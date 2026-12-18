@@ -50,6 +50,9 @@ class ConfigParamSchema {
   /// 可见性联动条件：{"param":"set_battery_type","eq":0} 或 {"param":...,"ne":2}
   final Map<String, dynamic>? visibility;
 
+  /// A panel catalog entry has no remote write capability.
+  final String? catalogAccess;
+
   const ConfigParamSchema({
     required this.paramKey,
     required this.groupCode,
@@ -66,6 +69,7 @@ class ConfigParamSchema {
     required this.displayNameKey,
     this.sortOrder = 0,
     this.visibility,
+    this.catalogAccess,
   });
 
   factory ConfigParamSchema.fromJson(Map<String, dynamic> json) {
@@ -89,7 +93,10 @@ class ConfigParamSchema {
       min: toDouble(json['min']),
       max: toDouble(json['max']),
       enumMap: enumMap,
-      step: toDouble(json['step']),
+      step: toDouble(json['step']) ??
+          (json['scale'] is num && json['scale'] > 0 && json['scale'] < 1
+              ? toDouble(json['scale'])
+              : null),
       permissionCode: json['permission_code']?.toString(),
       confirmationMode: json['confirmation_mode']?.toString(),
       displayNameKey:
@@ -97,11 +104,21 @@ class ConfigParamSchema {
       sortOrder:
           (json['sort_order'] is num) ? (json['sort_order'] as num).toInt() : 0,
       visibility: toMap(json['visibility']),
+      catalogAccess: json['catalog_access'] as String?,
     );
   }
 
   /// 是否需要修改前二次确认（modal）
   bool get needsModalConfirm => confirmationMode == 'modal';
+
+  bool get isCurrent =>
+      unit?.trim() == 'A' ||
+      const {
+        'set_max_charge_current',
+        'set_max_chg_curr',
+        'set_ac_charge_current',
+        'set_max_discharge_current',
+      }.contains(paramKey);
 
   /// display_name_key（config.set_xxx）→ l10n key（config_set_xxx）
   String get l10nNameKey => displayNameKey.replaceAll('.', '_');
@@ -182,6 +199,21 @@ bool controlStateHasReported(Map<String, dynamic> state) {
   return sync is String && sync != 'unknown';
 }
 
+bool modbusLeadBattery(Map<String, dynamic> reported) {
+  final mode = reported['set_modbus_battery_mode'] ??
+      reported['set_modbus_3ku_battery_mode'];
+  return mode == 0 || mode == 1 || mode == '0' || mode == '1';
+}
+
+bool modbusFixedVoltage(String key, Map<String, dynamic> reported) =>
+    modbusLeadBattery(reported) &&
+    const {
+      'set_modbus_battery_cv_voltage',
+      'set_modbus_battery_float_voltage',
+      'set_modbus_battery_low_alarm_voltage',
+      'set_modbus_battery_shutdown_voltage',
+    }.contains(key);
+
 /// 可见性联动判断：
 /// visibility={"param":"X","eq":v} → 仅当 X 当前值 == v 显示；
 /// visibility={"param":"X","ne":v} → 仅当 X 当前值 != v 显示。
@@ -190,12 +222,19 @@ bool configParamVisible(
   ConfigParamSchema schema,
   Map<String, dynamic> values,
 ) {
+  if (schema.paramKey.startsWith('set_soc_') && modbusLeadBattery(values)) {
+    return false;
+  }
   final vis = schema.visibility;
   if (vis == null) return true;
   final depKey = vis['param'];
   if (depKey is! String) return true;
   final current = values[depKey];
   if (current == null) return false;
+  final allowed = vis['in'];
+  if (allowed is List) {
+    return allowed.any((item) => item == current || item.toString() == current.toString());
+  }
   if (vis.containsKey('eq')) {
     return current.toString() == vis['eq'].toString();
   }
@@ -234,9 +273,9 @@ dynamic configBoolForWrite(bool value, dynamic original) {
   return value ? 1 : 0;
 }
 
-/// 枚举写回：保持与原值相同的 JSON 类型（num 或 string）
+/// 枚举写回：有原值时保留类型；初次写入时把数字选项作为数字发送。
 dynamic configEnumForWrite(String optionKey, dynamic original) {
-  if (original is num) {
+  if (original is num || original == null) {
     return int.tryParse(optionKey) ?? optionKey;
   }
   return optionKey;

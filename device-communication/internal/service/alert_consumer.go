@@ -60,7 +60,7 @@ func NewAlertConsumer(brokers []string, topic string, groupID string, rdb *redis
 			Brokers:  brokers,
 			Topic:    topic,
 			GroupID:  groupID,
-			MinBytes: 1,                // 降低阈值，避免低频小消息延迟
+			MinBytes: 1, // 降低阈值，避免低频小消息延迟
 			MaxBytes: 10e6,
 			MaxWait:  1 * time.Second, // 最多等待1秒即返回可用消息
 		}),
@@ -111,7 +111,13 @@ func (a *AlertConsumer) SetWaitGroup(wg *sync.WaitGroup) {
 }
 
 func (a *AlertConsumer) Start(ctx context.Context) {
-	go runOrderedKafkaConsumer(ctx, "alert-consumer", a.consumer, a.processAlert, 250*time.Millisecond, a.wg)
+	go runOrderedKafkaConsumer(ctx, "alert-consumer", a.consumer, func(ctx context.Context, msg kafka.Message) error {
+		err := a.processAlert(ctx, msg)
+		if err == nil && a.metrics != nil {
+			a.metrics.IncProcessed("alert-consumer")
+		}
+		return err
+	}, 250*time.Millisecond, a.wg)
 }
 
 func (a *AlertConsumer) processAlert(ctx context.Context, m kafka.Message) error {
@@ -566,7 +572,7 @@ func (a *AlertConsumer) HandleMQTTAlarm(sn string, payload []byte) {
 			SN:         sn,
 			ReceivedAt: receivedAt,
 		}
-		
+
 		// Handle code field (support both string and number)
 		switch v := payloadMap["code"].(type) {
 		case string:
@@ -578,7 +584,7 @@ func (a *AlertConsumer) HandleMQTTAlarm(sn string, payload []byte) {
 		default:
 			alarm.Message = "unknown_alarm"
 		}
-		
+
 		// Map level from numeric to name
 		if level, ok := payloadMap["level"].(float64); ok {
 			switch int(level) {
@@ -590,7 +596,7 @@ func (a *AlertConsumer) HandleMQTTAlarm(sn string, payload []byte) {
 				alarm.Level = fmt.Sprintf("level_%d", int(level))
 			}
 		}
-		
+
 		// Map state: your spec says 1=active, 0=recovered (reversed from old system)
 		if state, ok := payloadMap["state"].(float64); ok {
 			if int(state) == 1 {
@@ -616,7 +622,7 @@ func (a *AlertConsumer) HandleMQTTAlarm(sn string, payload []byte) {
 				return
 			}
 		}
-		
+
 		a.markAlertProcessed(ctx, msgKey)
 		logger.Info("MQTT legacy alarm delivered", zap.String("sn", sn), zap.String("message", alarm.Message), zap.String("level", alarm.Level))
 		return

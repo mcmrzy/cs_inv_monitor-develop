@@ -19,7 +19,7 @@ import (
 
 // DataFreshnessChecker 数据新鲜度检查器
 type DataFreshnessChecker struct {
-	ReportMaxAge   time.Duration // 遥测数据最大年龄（默认 10 分钟）
+	ReportMaxAge    time.Duration // 遥测数据最大年龄（默认 10 分钟）
 	HeartbeatMaxAge time.Duration // 心跳数据最大年龄（默认 2 分钟）
 }
 
@@ -936,7 +936,7 @@ func (r *DeviceRepository) GetBySN(ctx context.Context, sn string) (*model.Devic
 			   d.last_online_at, d.created_at, d.updated_at,
 			   COALESCE(d.alias, ''), COALESCE(d.remark, ''),
 			   COALESCE(d.phase, ''), COALESCE(d.inverter_module, ''), COALESCE(d.hardware_version, ''), COALESCE(d.bootloader_version, ''),
-			   COALESCE(d.rated_power_w, 0), d.info_reported_at
+			   COALESCE(d.rated_power_w, 0), d.info_reported_at, COALESCE(d.reported_model,''), rd.updated_at, COALESCE(dm.model_code,'')
 		FROM devices d
 		LEFT JOIN device_models dm ON d.model_id = dm.id
 		LEFT JOIN v_device_latest rd ON rd.device_sn = d.sn
@@ -961,7 +961,7 @@ func (r *DeviceRepository) GetBySN(ctx context.Context, sn string) (*model.Devic
 		&device.CreatedAt, &device.UpdatedAt,
 		&device.Alias, &device.Remark,
 		&device.Phase, &device.InverterModule, &device.HardwareVersion, &device.BootloaderVersion,
-		&device.RatedPowerW, &infoReportedAt,
+		&device.RatedPowerW, &infoReportedAt, &device.ReportedModel, &device.TelemetryUpdatedAt, &device.BoundModel,
 	)
 
 	if err != nil {
@@ -987,6 +987,7 @@ func (r *DeviceRepository) GetBySN(ctx context.Context, sn string) (*model.Devic
 // DeviceListParams 设备列表查询参数（DeviceRepository.List / DeviceService.List 共用）。
 // Status < 0 表示不过滤状态；LastOnlineStart/LastOnlineEnd 为可选的最后在线时间范围。
 type DeviceListParams struct {
+	Issue           string
 	ScopePlan       *model.ScopePlan
 	UserID          int64
 	StationID       int64
@@ -1075,8 +1076,8 @@ func (r *DeviceRepository) List(ctx context.Context, params DeviceListParams) ([
 	} else if !params.IsSystemAdmin {
 		scopeArgs = append(scopeArgs, params.UserID)
 	}
-	listFrom += scope
-	countFrom += scope
+	listFrom += scope + DeviceIssueClause(params.Issue)
+	countFrom += scope + DeviceIssueClause(params.Issue)
 
 	// Filters start after the selected authorization scope's parameters.
 	argStart := len(scopeArgs) + 1
@@ -1096,7 +1097,7 @@ func (r *DeviceRepository) List(ctx context.Context, params DeviceListParams) ([
 	if !params.IsSystemAdmin {
 		orderClause = ` ORDER BY d.global_sort_order, d.created_at DESC, d.id`
 	}
-	query := `SELECT ` + deviceListSelectColumns + `, COALESCE(owner.nickname, ''), COALESCE(owner.phone, '')` + baseQuery + orderClause + ` LIMIT $` + fmt.Sprintf("%d", argIdx) + ` OFFSET $` + fmt.Sprintf("%d", argIdx+1)
+	query := `SELECT ` + deviceListSelectColumns + `, COALESCE(owner.nickname, ''), COALESCE(owner.phone, ''), COALESCE(d.reported_model,''), COALESCE(dm.model_code,'')` + baseQuery + orderClause + ` LIMIT $` + fmt.Sprintf("%d", argIdx) + ` OFFSET $` + fmt.Sprintf("%d", argIdx+1)
 
 	args = append(args, params.PageSize, offset)
 
@@ -1126,7 +1127,7 @@ func (r *DeviceRepository) List(ctx context.Context, params DeviceListParams) ([
 			&device.StationName,
 			&device.Alias, &device.Remark,
 			&device.RatedPowerW, &device.TelemetryUpdatedAt,
-			&owner.Nickname, &owner.Phone,
+			&owner.Nickname, &owner.Phone, &device.ReportedModel, &device.BoundModel,
 		); err != nil {
 			return nil, 0, err
 		}
@@ -1142,7 +1143,9 @@ func (r *DeviceRepository) List(ctx context.Context, params DeviceListParams) ([
 		devices = append(devices, &device)
 	}
 
-	if err := rows.Err(); err != nil { return nil, 0, err }
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
 	rows.Close()
 	r.attachDeviceListBMS(ctx, devices)
 	return devices, total, nil
@@ -1217,7 +1220,9 @@ func (r *DeviceRepository) GetByStationID(ctx context.Context, stationID int64) 
 		devices = append(devices, &device)
 	}
 
-	if err := rows.Err(); err != nil { return nil, err }
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	rows.Close()
 	r.attachDeviceListBMS(ctx, devices)
 	return devices, nil
@@ -1336,6 +1341,13 @@ func (r *StationRepository) ReorderStations(ctx context.Context, userID int64, i
 }
 
 func normalizeRealtimeData(data map[string]interface{}) map[string]interface{} {
+	if data["updated_at"] == nil {
+		if timestamp, ok := data["_timestamp"].(float64); data["_msg_type"] == "heartbeat" && ok && timestamp > 0 && timestamp < 253402300800 {
+			data["updated_at"] = time.Unix(int64(timestamp), 0).UTC().Format(time.RFC3339)
+		} else if receivedAt, ok := data["_updated_at"].(string); ok && receivedAt != "" {
+			data["updated_at"] = receivedAt
+		}
+	}
 	// bat (V2) → 也展平到顶层（与 batt 同逻辑）
 	if bat, ok := data["bat"]; ok {
 		if batMap, ok := bat.(map[string]interface{}); ok {
@@ -1577,7 +1589,7 @@ func (r *DeviceRepository) getRealtimeData(ctx context.Context, sn string) (map[
 	online := false
 	var deviceStatus int
 	err := r.db.QueryRow(ctx, `SELECT status FROM devices WHERE sn=$1 AND deleted_at IS NULL`, sn).Scan(&deviceStatus)
-	if err == nil && deviceStatus == 1 {
+	if err == nil && (deviceStatus == 1 || deviceStatus == 2) {
 		online = true
 	}
 
@@ -1653,6 +1665,7 @@ func (r *DeviceRepository) getRealtimeData(ctx context.Context, sn string) (map[
 			}
 		}
 
+		result["online"] = online // cached telemetry must not replace current link state
 		if len(result) > 3 {
 			return normalizeRealtimeData(result), nil
 		}
@@ -1720,7 +1733,7 @@ func (r *DeviceRepository) BatchGetRealtimeData(ctx context.Context, sns []strin
 		// No Redis: return minimal data from DB
 		for _, sn := range sns {
 			online := false
-			if status, ok := statusMap[sn]; ok && status == 1 {
+			if status, ok := statusMap[sn]; ok && (status == 1 || status == 2) {
 				online = true
 			}
 			result[sn] = map[string]interface{}{"device_sn": sn, "online": online}
@@ -1756,7 +1769,7 @@ func (r *DeviceRepository) BatchGetRealtimeData(ctx context.Context, sns []strin
 	for _, sn := range sns {
 		c := cmds[sn]
 		online := false
-		if status, ok := statusMap[sn]; ok && status == 1 {
+		if status, ok := statusMap[sn]; ok && (status == 1 || status == 2) {
 			online = true
 		}
 		if c.exists.Val() > 0 {
@@ -1817,6 +1830,7 @@ func (r *DeviceRepository) BatchGetRealtimeData(ctx context.Context, sns []strin
 			}
 		}
 
+		data["online"] = online
 		if len(data) > 3 {
 			result[sn] = normalizeRealtimeData(data)
 		} else {
@@ -2277,7 +2291,7 @@ func (r *DeviceRepository) UpdateCommandLogStatus(ctx context.Context, taskID, s
 	defer tx.Rollback(ctx)
 	if _, err = tx.Exec(ctx, `
 		UPDATE device_cmd_logs SET status = $2, result = $3
-		WHERE task_id = $1
+		WHERE task_id = $1 AND status IN ('pending','queued','sent')
 	`, taskID, status, message); err != nil {
 		return err
 	}
@@ -2287,7 +2301,7 @@ func (r *DeviceRepository) UpdateCommandLogStatus(ctx context.Context, taskID, s
 		queued_at=CASE WHEN $4 THEN NOW() ELSE queued_at END,
 		sent_at=CASE WHEN $5 THEN NOW() ELSE sent_at END,
 		completed_at=CASE WHEN $6 THEN NOW() ELSE completed_at END
-		WHERE task_id=$1::uuid`, taskID, status, message,
+		WHERE task_id=$1::uuid AND status IN ('pending','queued','sent')`, taskID, status, message,
 		status == "queued", status == "sent",
 		status == "failed" || status == "timeout" || status == "cancelled"); err != nil {
 		return err
@@ -2929,22 +2943,31 @@ func (r *DeviceRepository) GetOverview(ctx context.Context, userID int64, tz str
 	return result, nil
 }
 
-func (r *DeviceRepository) GetCommandHistory(ctx context.Context, sn string, page, pageSize int) ([]map[string]interface{}, int64, error) {
+func (r *DeviceRepository) GetCommandHistory(ctx context.Context, sn string, page, pageSize int, taskIDs ...string) ([]map[string]interface{}, int64, error) {
 	offset := (page - 1) * pageSize
 
 	var total int64
-	err := r.db.QueryRow(ctx, `SELECT COUNT(*) FROM device_cmd_logs WHERE device_sn = $1`, sn).Scan(&total)
-	if err != nil {
-		return nil, 0, err
+	filter := "device_sn = $1"
+	args := []any{sn}
+	if len(taskIDs) > 0 && taskIDs[0] != "" {
+		filter += " AND task_id = $2"
+		args = append(args, taskIDs[0])
+	}
+	// Receipt polling always requests the first page of one task. Count matching
+	// rows in the same snapshot, without assuming task_id is unique. Later pages
+	// still need a separate count when OFFSET leaves an empty page.
+	countColumn := ""
+	if len(args) == 2 && offset == 0 {
+		countColumn = ", COUNT(*) OVER ()"
+	} else {
+		if err := r.db.QueryRow(ctx, "SELECT COUNT(*) FROM device_cmd_logs WHERE "+filter, args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
 	}
 
 	rows, err := r.db.Query(ctx, `
-		SELECT id, device_sn, cmd, task_id, params, status, result, message, data, sent_at
-		FROM device_cmd_logs 
-		WHERE device_sn = $1 
-		ORDER BY sent_at DESC 
-		LIMIT $2 OFFSET $3
-	`, sn, pageSize, offset)
+		SELECT id, device_sn, cmd, COALESCE(task_id,''), params, COALESCE(status,''), result, message, data, sent_at`+countColumn+`
+		FROM device_cmd_logs WHERE `+filter+fmt.Sprintf(" ORDER BY sent_at DESC, id DESC LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2), append(args, pageSize, offset)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2959,14 +2982,19 @@ func (r *DeviceRepository) GetCommandHistory(ctx context.Context, sn string, pag
 		var result, msg *string
 		var sentAt *time.Time
 
-		if err := rows.Scan(&id, &deviceSn, &cmdName, &taskID, &paramsJSON, &status, &result, &msg, &dataJSON, &sentAt); err != nil {
-			continue
+		dest := []any{&id, &deviceSn, &cmdName, &taskID, &paramsJSON, &status, &result, &msg, &dataJSON, &sentAt}
+		if countColumn != "" {
+			dest = append(dest, &total)
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, 0, fmt.Errorf("scan command history: %w", err)
 		}
 
 		item := map[string]interface{}{
 			"id":            id,
 			"device_sn":     deviceSn,
 			"command_name":  cmdName,
+			"command_code":  cmdName,
 			"command_label": cmdName,
 			"task_id":       taskID,
 			"req_id":        taskID,
@@ -2979,8 +3007,11 @@ func (r *DeviceRepository) GetCommandHistory(ctx context.Context, sn string, pag
 			json.Unmarshal(paramsJSON, &p)
 			item["params"] = p
 		}
-		if msg != nil {
+		if msg != nil && *msg != "" {
 			item["result_message"] = *msg
+		} else if result != nil && (status == "pending" || status == "queued" || status == "sent") {
+			// UpdateCommandLogStatus stores the transport detail in result.
+			item["result_message"] = *result
 		}
 		if result != nil {
 			item["result"] = *result
@@ -2994,7 +3025,7 @@ func (r *DeviceRepository) GetCommandHistory(ctx context.Context, sn string, pag
 		commands = append(commands, item)
 	}
 
-	return commands, total, nil
+	return commands, total, rows.Err()
 }
 
 func (r *DeviceRepository) Delete(ctx context.Context, sn string) error {
@@ -3014,11 +3045,11 @@ func NewAlarmRepository(db *pgxpool.Pool) *AlarmRepository {
 }
 
 type AlarmListParams struct {
-	UserID       int64
-	StationID    int64
-	Status       int
-	AlarmLevel   int
-	Keyword      string
+	UserID     int64
+	StationID  int64
+	Status     int
+	AlarmLevel int
+	Keyword    string
 	// StartTime/EndTime 为 YYYY-MM-DD 日期字符串（可选），按 created_at 日期范围
 	// 过滤且含边界日期（endTime 截止到当日 23:59:59），语义与 notifications
 	// 列表接口的同名参数一致。为空时不追加条件。

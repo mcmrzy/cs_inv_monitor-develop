@@ -12,7 +12,7 @@ import api from '@/services/api'
 import { alertApi, notificationApi } from '@/services/alertApi'
 import { deviceApi } from '@/services/deviceApi'
 import { getApiErrorMessage, protocolApi, type AlarmEvent } from '@/services/protocolApi'
-import { ALARM_LEVEL_MAP, getAlarmLevelDisplay, getAlarmMessageI18nKey } from '@/utils/constants'
+import { ALARM_LEVEL_MAP, displayAlarmCode, getAlarmLevelDisplay, getAlarmMessageI18nKey } from '@/utils/constants'
 import { queryKeys } from '@/utils/queryKeys'
 import { formatInTimezone } from '@/utils/timezone'
 import type { Alert } from '@/types'
@@ -287,8 +287,8 @@ const AlertsPage: React.FC = () => {
     {
       title: t('alert.faultCode'), dataIndex: 'code', width: 180,
       render: (code: string, event: AlarmEvent) => event.fault_message
-        ? <>{event.fault_message} <Text type="secondary">#{code}</Text></>
-        : code,
+        ? <>{event.fault_message} <Text type="secondary">#{displayAlarmCode(code)}</Text></>
+        : displayAlarmCode(code),
     },
     {
       title: t('alert.alertLevel'), dataIndex: 'level', width: 90,
@@ -331,7 +331,7 @@ const AlertsPage: React.FC = () => {
         ? <a onClick={() => navigate(`/devices/${sn}/detail`)} style={{ fontFamily: 'monospace' }}>{sn}</a>
         : '-',
     },
-    { title: t('alert.faultCode'), dataIndex: 'fault_code', key: 'fault_code', width: 80 },
+    { title: t('alert.faultCode'), dataIndex: 'fault_code', key: 'fault_code', width: 80, render: displayAlarmCode },
     {
       title: t('alert.alertLevel'), dataIndex: 'alarm_level', key: 'alarm_level', width: 80,
       render: (level: number | string, record: any) => {

@@ -53,10 +53,11 @@ func (h *DeviceHandler) GetRealtimeData(c *gin.Context) {
 	}
 
 	response.Success(c, map[string]interface{}{
-		"device_sn": deviceSN,
-		"data_time": data["updated_at"],
-		"online":    data["online"],
-		"realtime":  data,
+		"device_sn":   deviceSN,
+		"data_time":   data["updated_at"],
+		"online":      data["online"],
+		"realtime":    data,
+		"diagnostics": diagnose(data, nil, time.Now()),
 	})
 }
 

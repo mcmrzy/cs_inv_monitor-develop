@@ -48,8 +48,8 @@ const List<SettingsCategory> settingsCategories = [
   ),
   SettingsCategory(
     id: 'battery',
-    icon: Icons.battery_charging_full_rounded,
-    color: Color(0xFF10B981),
+    icon: Icons.battery_charging_full_outlined,
+    color: AppColors.teal,
     paramKeys: [
       'set_battery_type',
       'set_battery_capacity',
@@ -60,8 +60,8 @@ const List<SettingsCategory> settingsCategories = [
   ),
   SettingsCategory(
     id: 'charge',
-    icon: Icons.bolt_rounded,
-    color: Color(0xFFF59E0B),
+    icon: Icons.bolt_outlined,
+    color: AppColors.orange,
     paramKeys: [
       'set_max_chg_curr',
       'set_max_charge_current',
@@ -78,8 +78,8 @@ const List<SettingsCategory> settingsCategories = [
   ),
   SettingsCategory(
     id: 'discharge',
-    icon: Icons.electric_bolt_rounded,
-    color: Color(0xFFEF4444),
+    icon: Icons.battery_alert_outlined,
+    color: AppColors.purple,
     paramKeys: [
       'set_max_discharge_current',
       'set_low_volt_return_utl',
@@ -92,24 +92,26 @@ const List<SettingsCategory> settingsCategories = [
   ),
   SettingsCategory(
     id: 'output',
-    icon: Icons.power_rounded,
-    color: Color(0xFF3B82F6),
+    icon: Icons.power_outlined,
+    color: AppColors.blue,
     paramKeys: [
       'set_output_voltage',
       'set_output_frequency',
       'set_ac_volt_range',
+      'set_modbus_power_saving',
+      'set_modbus_auto_frequency',
     ],
   ),
   SettingsCategory(
     id: 'solar',
-    icon: Icons.solar_power_rounded,
+    icon: Icons.solar_power_outlined,
     color: Color(0xFFF9A825),
     paramKeys: ['set_solar_power_balance', 'set_charge_priority'],
   ),
   SettingsCategory(
     id: 'generator',
-    icon: Icons.local_gas_station_rounded,
-    color: Color(0xFF14B8A6),
+    icon: Icons.local_gas_station_outlined,
+    color: AppColors.teal,
     paramKeys: [
       'set_gen_start_voltage',
       'set_gen_stop_voltage',
@@ -119,13 +121,16 @@ const List<SettingsCategory> settingsCategories = [
   ),
   SettingsCategory(
     id: 'alarm',
-    icon: Icons.notifications_active_rounded,
+    icon: Icons.notifications_outlined,
     color: Color(0xFFEC4899),
     paramKeys: [
       'set_buzzer',
       'set_alarm_control',
       'set_backlight_ctrl',
       'set_power_shutdown_alarm',
+      'set_modbus_input_change_alarm',
+      'set_modbus_battery_open_alarm',
+      'set_modbus_inverter_mute',
     ],
   ),
 ];
@@ -136,6 +141,47 @@ SettingsCategory? findSettingsCategory(String id) {
     if (c.id == id) return c;
   }
   return null;
+}
+
+List<SettingsCategory> settingsCategoriesForParameters(
+  Iterable<String> keys,
+  Map<String, ConfigParamSchema> schemas,
+) {
+  final categorized = {
+    for (final category in settingsCategories) ...category.paramKeys,
+  };
+  final unassigned = keys.where((key) => !categorized.contains(key)).toSet().toList()
+    ..sort();
+  const placements = {
+    'battery': 'battery', 'charge': 'charge', 'equalize': 'charge',
+    'discharge': 'discharge', 'soc': 'discharge', 'gen': 'generator',
+    'system': 'alarm', 'general': 'work_mode', 'application': 'output',
+    'parallel': 'parallel', 'bms': 'bms', 'output2': 'output2',
+    'socket': 'socket', 'schedule': 'schedule',
+  };
+  final additional = <String, List<String>>{};
+  for (final key in unassigned) {
+    final schema = schemas[key];
+    final category = placements[schema?.subGroup] ?? placements[schema?.groupCode] ?? 'other';
+    additional.putIfAbsent(category, () => []).add(key);
+  }
+  return [
+    for (final section in settingsCategories)
+      if (additional[section.id] case final List<String> extra)
+        SettingsCategory(
+          id: section.id, icon: section.icon, color: section.color,
+          paramKeys: [...section.paramKeys, ...extra],
+        )
+      else
+        section,
+    for (final (id, icon) in const [
+      ('bms', Icons.cable_rounded), ('parallel', Icons.hub_outlined),
+      ('output2', Icons.power_outlined), ('socket', Icons.outlet_outlined),
+      ('schedule', Icons.schedule_outlined), ('other', Icons.more_horiz_rounded),
+    ])
+      if (additional[id] case final List<String> extra)
+        SettingsCategory(id: id, icon: icon, color: AppColors.blue, paramKeys: extra),
+  ];
 }
 
 // ============================================================
@@ -152,6 +198,9 @@ String configParamName(AppLocalizations l10n, ConfigParamSchema schema) {
 
 /// 枚举选项文案：l10n.str('config_enum_' + 语义值)，无则 humanize 原值
 String configEnumOptionLabel(AppLocalizations l10n, String enumValue) {
+  if (RegExp(r'^\d+(?:\.\d+)?\s*(?:%|V|A|Hz|min)$').hasMatch(enumValue)) {
+    return enumValue;
+  }
   final key = 'config_enum_$enumValue';
   final text = l10n.str(key);
   if (text != key) return text;
@@ -185,12 +234,19 @@ String? configEnumSummaryText(
   final schema = schemaMap[paramKey];
   final value = values[paramKey];
   if (schema == null || value == null) return null;
-  for (final opt in schema.enumOptions) {
-    if (opt.key == value.toString()) {
-      return configEnumOptionLabel(l10n, opt.value);
-    }
+  return _configEnumValueText(l10n, schema.enumOptions, value);
+}
+
+String _configEnumValueText(
+  AppLocalizations l10n,
+  Iterable<ConfigEnumOption> options,
+  Object value,
+) {
+  final key = value.toString();
+  for (final option in options) {
+    if (option.key == key) return configEnumOptionLabel(l10n, option.value);
   }
-  return value.toString();
+  return key;
 }
 
 /// 取某数值参数的当前值文案（含单位，Dashboard 摘要用），无值返回 null
@@ -220,7 +276,7 @@ String? configBoolSummaryText(
 // 参数控件（第 2 层分类页 / 第 3 层高级参数页共用）
 // ============================================================
 
-/// 单个参数的卡片式控件：标题行 + number(Slider) / enum(ChoiceChip) / boolean(Switch)
+/// 参数标题和与参数类型对应的控件，电流使用档位选择。
 ///
 /// [onRequestChange] 只是「请求修改」，是否纳入待提交由页面决定
 /// （页面负责 confirmation_mode=='modal' 的确认弹窗）。
@@ -238,6 +294,12 @@ class ConfigParamControl extends StatelessWidget {
 
   /// 危险操作红色描边
   final bool dangerous;
+  final bool compact;
+
+  /// 设置目录的详情使用参数名和当前值并排的列表行。
+  final bool embedded;
+
+  final Set<num>? currentCommandValues;
 
   final ValueChanged<dynamic> onRequestChange;
 
@@ -249,12 +311,49 @@ class ConfigParamControl extends StatelessWidget {
     required this.onRequestChange,
     this.disabled = false,
     this.dangerous = false,
+    this.compact = false,
+    this.embedded = false,
+    this.currentCommandValues,
   });
 
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
     final theme = Theme.of(context);
+    if (embedded) return _buildListRow(context, l10n, theme);
+
+    if (compact) {
+      final label = _buildLabelRow(l10n, theme);
+      if (schema.controlType == 'boolean') {
+        final on = configBoolIsOn(value);
+        return Row(
+          children: [
+            Expanded(child: label),
+            if (value == null) const Text('—'),
+            Semantics(
+              label: configParamName(l10n, schema),
+              child: Switch(
+                value: on,
+                onChanged: disabled
+                    ? null
+                    : (v) => onRequestChange(configBoolForWrite(v, value)),
+              ),
+            ),
+          ],
+        );
+      }
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            label,
+            const SizedBox(height: 6),
+            _buildControl(context, l10n, theme),
+          ],
+        ),
+      );
+    }
 
     return Container(
       margin: EdgeInsets.only(bottom: 10.h),
@@ -273,17 +372,142 @@ class ConfigParamControl extends StatelessWidget {
             : null,
       ),
       child: Padding(
-        padding: EdgeInsets.symmetric(horizontal: 16.w, vertical: 12.h),
+        padding: EdgeInsets.symmetric(
+          horizontal: 16.w,
+          vertical: 12.h,
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _buildLabelRow(l10n, theme),
             SizedBox(height: 10.h),
-            _buildControl(l10n, theme),
+            _buildControl(context, l10n, theme),
           ],
         ),
       ),
     );
+  }
+
+  Widget _buildListRow(
+    BuildContext context,
+    AppLocalizations l10n,
+    ThemeData theme,
+  ) {
+    final label = _buildLabelRow(l10n, theme);
+    final valueStyle = theme.textTheme.bodyMedium?.copyWith(
+      color: modified
+          ? AppColor.primary(context)
+          : AppColor.textSecondary(context),
+      fontWeight: FontWeight.w600,
+    );
+    Widget control;
+    VoidCallback? onTap;
+    if (schema.controlType == 'boolean') {
+      control = value == null && disabled
+          ? Text('—', style: valueStyle)
+          : Semantics(
+              label: configParamName(l10n, schema),
+              child: Switch(
+                value: configBoolIsOn(value),
+                onChanged: disabled
+                    ? null
+                    : (on) => onRequestChange(configBoolForWrite(on, value)),
+              ),
+            );
+    } else if (schema.isCurrent) {
+      control = _buildCurrentPicker(context, l10n, theme);
+    } else {
+      final isEnum = schema.controlType == 'enum';
+      final options = schema.enumOptions;
+      final min = schema.min;
+      final max = schema.max;
+      final editable = !disabled &&
+          (isEnum
+              ? options.isNotEmpty
+              : min != null && max != null && max > min);
+      final display = switch (value) {
+        null => '—',
+        final current when isEnum => _configEnumValueText(l10n, options, current),
+        final num current => formatConfigNumber(current, schema),
+        final current => current.toString(),
+      };
+      control = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            child: Text(display, textAlign: TextAlign.end, style: valueStyle),
+          ),
+          if (editable) ...[
+            const SizedBox(width: 4),
+            Icon(
+              Icons.chevron_right_rounded,
+              color: AppColor.textSecondary(context),
+              size: 18,
+            ),
+          ],
+        ],
+      );
+      if (editable) onTap = () => _editListValue(context, l10n);
+    }
+
+    return InkWell(
+      onTap: onTap,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 52),
+        child: Row(
+          children: [
+            Expanded(flex: 3, child: label),
+            const SizedBox(width: 8),
+            Flexible(
+              flex: 2,
+              child: Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: control,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _editListValue(
+    BuildContext context,
+    AppLocalizations l10n,
+  ) async {
+    dynamic draft = value;
+    final selected = await showDialog<Object>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setState) => AlertDialog(
+          scrollable: true,
+          title: Text(configParamName(l10n, schema)),
+          content: SizedBox(
+            width: 320,
+            child: ConfigParamControl(
+              schema: schema,
+              value: draft,
+              modified: false,
+              compact: compact,
+              onRequestChange: (selection) => setState(() => draft = selection),
+            )._buildControl(context, l10n, Theme.of(context)),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: Text(l10n.cancel),
+            ),
+            FilledButton(
+              onPressed: draft == value
+                  ? null
+                  : () => Navigator.pop(dialogContext, draft),
+              child: Text(l10n.confirm),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (selected != null && context.mounted) onRequestChange(selected);
   }
 
   /// 标题行：危险图标 + 名称 + modal 提示 + 已修改徽标
@@ -339,20 +563,156 @@ class ConfigParamControl extends StatelessWidget {
     );
   }
 
-  Widget _buildControl(AppLocalizations l10n, ThemeData theme) {
+  Widget _buildControl(
+    BuildContext context,
+    AppLocalizations l10n,
+    ThemeData theme,
+  ) {
+    if (schema.isCurrent && schema.controlType != 'boolean') {
+      return _buildCurrentPicker(context, l10n, theme);
+    }
     switch (schema.controlType) {
       case 'enum':
         return _buildEnum(l10n, theme);
       case 'boolean':
         return _buildSwitch(l10n, theme);
       default:
-        return _buildNumber(theme);
+        return _buildNumber(context, theme);
     }
+  }
+
+  Widget _buildCurrentPicker(
+    BuildContext context,
+    AppLocalizations l10n,
+    ThemeData theme,
+  ) {
+    final commandValues = currentCommandValues;
+    final labels = <num, String>{};
+    for (final option in schema.enumOptions) {
+      final amps = num.tryParse(option.key);
+      if (amps == null || !amps.isFinite) continue;
+      labels[amps] = configEnumOptionLabel(l10n, option.value);
+    }
+
+    final hasExplicitValues =
+        schema.enumMap?.isNotEmpty == true || commandValues != null;
+    final explicitValues = (labels.isNotEmpty
+            ? labels.keys.where((amps) => commandValues?.contains(amps) ?? true)
+            : commandValues ?? const <num>{})
+        .toList()
+      ..sort();
+    final lower = schema.min;
+    final upper = schema.max;
+    final step = schema.step;
+    final intervals = !hasExplicitValues &&
+            schema.controlType == 'number' &&
+            lower != null &&
+            lower.isFinite &&
+            upper != null &&
+            upper.isFinite &&
+            step != null &&
+            step.isFinite &&
+            step > 0
+        ? (upper - lower) / step
+        : -1.0;
+    final count = hasExplicitValues
+        ? explicitValues.length
+        : intervals.isFinite && intervals >= 0
+            ? (intervals + 1e-9).floor() + 1
+            : 0;
+    final current = num.tryParse(value?.toString() ?? '');
+
+    String label(num amps) {
+      final amount = amps == amps.truncateToDouble() ? amps.toInt() : amps;
+      return labels[amps] ?? '$amount A';
+    }
+
+    final display = current != null && current.isFinite ? label(current) : '—';
+    if (count == 0) {
+      return Text(
+        display,
+        style:
+            embedded ? theme.textTheme.bodyMedium : theme.textTheme.titleMedium,
+      );
+    }
+
+    return OutlinedButton.icon(
+      style: embedded
+          ? OutlinedButton.styleFrom(
+              minimumSize: const Size(0, 36),
+              padding: const EdgeInsetsDirectional.only(start: 10, end: 6),
+              foregroundColor: AppColor.primary(context),
+              backgroundColor: disabled ? null : AppColor.primarySoft(context),
+              side: BorderSide.none,
+            )
+          : null,
+      icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 18),
+      iconAlignment: IconAlignment.end,
+      label: Text(display),
+      onPressed: disabled
+          ? null
+          : () async {
+              final selected = await showModalBottomSheet<num>(
+                context: context,
+                isScrollControlled: true,
+                showDragHandle: true,
+                builder: (sheetContext) => FractionallySizedBox(
+                  heightFactor: 0.6,
+                  child: SafeArea(
+                    top: false,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                          child: Text(
+                            configParamName(l10n, schema),
+                            style: theme.textTheme.titleMedium,
+                          ),
+                        ),
+                        Expanded(
+                          child: ListView.builder(
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            itemCount: count,
+                            itemBuilder: (_, index) {
+                              final amps = hasExplicitValues
+                                  ? explicitValues[index]
+                                  : num.parse(
+                                      (lower! + index * step!)
+                                          .toStringAsPrecision(15),
+                                    );
+                              return ListTile(
+                                title: Text(label(amps)),
+                                selected: current == amps,
+                                selectedColor: AppColor.primary(sheetContext),
+                                selectedTileColor:
+                                    AppColor.primarySoft(sheetContext),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                trailing: current == amps
+                                    ? const Icon(Icons.check_rounded)
+                                    : null,
+                                onTap: () => Navigator.pop(sheetContext, amps),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+              if (selected != null && selected != current && context.mounted) {
+                onRequestChange(selected);
+              }
+            },
+    );
   }
 
   // ==================== number：Slider + 大号当前值 ====================
 
-  Widget _buildNumber(ThemeData theme) {
+  Widget _buildNumber(BuildContext context, ThemeData theme) {
     final min = schema.min;
     final max = schema.max;
     final decimals = configDecimalsForStep(schema.step);
@@ -369,21 +729,78 @@ class ConfigParamControl extends StatelessWidget {
       );
     }
 
-    final current = value is num ? (value as num).toDouble() : min;
+    final hasValue = value is num && (value as num).isFinite;
+    final current = hasValue ? (value as num).toDouble() : min;
     final clamped = current.clamp(min, max);
     final divisions = ((max - min) / schema.effectiveStep).round();
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final number = Text(
+      compact && !hasValue ? '—' : formatConfigNumber(current, schema),
+      style: TextStyle(
+        fontSize: compact ? 22.sp : 18.sp,
+        fontWeight: FontWeight.w700,
+        color:
+            modified ? AppColor.primary(context) : theme.colorScheme.onSurface,
+      ),
+    );
+    final canStep = !disabled && hasValue;
+    final stepperStyle = IconButton.styleFrom(
+      foregroundColor: AppColor.primary(context),
+      backgroundColor: AppColor.primarySoft(context),
+      disabledBackgroundColor: AppColor.surfaceHover(context),
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          formatConfigNumber(current, schema),
-          style: TextStyle(
-            fontSize: 18.sp,
-            fontWeight: FontWeight.w700,
-            color: modified ? AppColors.primary : theme.colorScheme.onSurface,
-          ),
-        ),
+        if (compact)
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              runSpacing: 4,
+              children: [
+                number,
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton.filledTonal(
+                      style: stepperStyle,
+                      tooltip: zh ? '减少' : 'Decrease',
+                      onPressed: canStep && clamped > min
+                          ? () => onRequestChange(
+                                configNumberForWrite(
+                                  (clamped - schema.effectiveStep)
+                                      .clamp(min, max),
+                                  schema,
+                                ),
+                              )
+                          : null,
+                      icon: const Icon(Icons.remove, size: 20),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton.filledTonal(
+                      style: stepperStyle,
+                      tooltip: zh ? '增加' : 'Increase',
+                      onPressed: canStep && clamped < max
+                          ? () => onRequestChange(
+                                configNumberForWrite(
+                                  (clamped + schema.effectiveStep)
+                                      .clamp(min, max),
+                                  schema,
+                                ),
+                              )
+                          : null,
+                      icon: const Icon(Icons.add, size: 20),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          )
+        else
+          number,
         SizedBox(height: 4.h),
         Slider(
           value: clamped,
@@ -433,7 +850,33 @@ class ConfigParamControl extends StatelessWidget {
       onRequestChange(configEnumForWrite(opt.key, value));
     }
 
-    // 选项 ≤4 个用 ChoiceChip 横排；否则竖排列表
+    if (options.length > 8) {
+      final reportedKey = value?.toString();
+      return DropdownButton<String>(
+        isExpanded: true,
+        menuMaxHeight: 320,
+        value: options.any((option) => option.key == reportedKey)
+            ? reportedKey
+            : null,
+        hint: Text(l10n.str('no_data')),
+        items: [
+          for (final option in options)
+            DropdownMenuItem(
+              value: option.key,
+              child: Text(configEnumOptionLabel(l10n, option.value)),
+            ),
+        ],
+        onChanged: disabled
+            ? null
+            : (key) {
+                if (key != null) {
+                  onRequestChange(configEnumForWrite(key, value));
+                }
+              },
+      );
+    }
+
+    // Keep short option lists visible without opening a menu.
     if (options.length <= 4) {
       return Wrap(
         spacing: 8.w,
@@ -561,6 +1004,7 @@ class ConfigApplyBar extends StatelessWidget {
             FilledButton(
               onPressed: applying ? null : onApply,
               style: FilledButton.styleFrom(
+                minimumSize: const Size(144, 52),
                 padding: EdgeInsets.symmetric(horizontal: 24.w, vertical: 12.h),
               ),
               child: applying

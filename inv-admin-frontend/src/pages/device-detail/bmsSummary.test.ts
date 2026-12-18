@@ -45,6 +45,12 @@ describe('CMD08 summary normalization', () => {
   })
 })
 describe('Independent BMS freshness', () => {
+  it.each(['CSERGY', 'JBD A14', 'PYLON'])('checks panel sample age and slot limit for %s', protocol => {
+    const panel = { layout: 1, protocol, age_ms: 4999, battery_count: null, cell_voltages: Array(36).fill(3230) }
+    expect(parse(sample(panel)).cells).toHaveLength(32)
+    expect(bmsAvailability(parse(sample(panel)), NOW)).toBe('live')
+    expect(bmsAvailability(parse(sample({ ...panel, age_ms: 5000 })), NOW)).toBe('offline')
+  })
   it('remains valid between 180s heartbeats and expires at its own deadline', () => {
     expect(bmsAvailability(parse(), NOW + 150_000)).toBe('live')
     expect(bmsAvailability(parse(), NOW + 210_000)).toBe('expired')

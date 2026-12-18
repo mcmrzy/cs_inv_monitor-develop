@@ -20,16 +20,16 @@ import (
 )
 
 type DataService struct {
-	repo            *repository.DeviceRepository
-	metaRepo        *repository.MetadataRepository
-	hub             *mqtt.Hub
-	rdb             *redis.Client
-	apiServer       string
-	internalKey     string
-	httpClient      *http.Client
-	mqttStats       mqtt.MQTTStats
-	dlqPrefixes     []string
-	ingestMetrics   *IngestMetrics
+	repo          *repository.DeviceRepository
+	metaRepo      *repository.MetadataRepository
+	hub           *mqtt.Hub
+	rdb           *redis.Client
+	apiServer     string
+	internalKey   string
+	httpClient    *http.Client
+	mqttStats     mqtt.MQTTStats
+	dlqPrefixes   []string
+	ingestMetrics *IngestMetrics
 }
 
 func NewDataService(repo *repository.DeviceRepository, metaRepo *repository.MetadataRepository, hub *mqtt.Hub, rdb *redis.Client, apiServer string, internalKey string) *DataService {
@@ -78,16 +78,19 @@ func (s *DataService) SendCommand(sn string, cmdType string, params map[string]i
 
 // QueueCommand 将命令入队到 Redis，设备上线后自动发送
 func (s *DataService) QueueCommand(sn string, cmdType string, rawPayload []byte) error {
+	if requiresLiveValidation(cmdType) {
+		return fmt.Errorf("command %s requires live validation", cmdType)
+	}
 	if s.rdb == nil {
 		return fmt.Errorf("redis not available")
 	}
 
 	queueKey := "device:cmd:queue:" + sn
 	entry := map[string]interface{}{
-		"command":    cmdType,
+		"command":     cmdType,
 		"raw_payload": string(rawPayload),
-		"t":          time.Now().Unix(),
-		"expires_at": time.Now().Add(24 * time.Hour).Unix(),
+		"t":           time.Now().Unix(),
+		"expires_at":  time.Now().Add(24 * time.Hour).Unix(),
 	}
 	data, err := json.Marshal(entry)
 	if err != nil {
@@ -183,6 +186,16 @@ func (s *DataService) FlushPendingCommands(ctx context.Context, sn string) {
 	}
 }
 
+func requiresLiveValidation(cmd string) bool {
+	switch cmd {
+	case "ac_on", "ac_off", "scheduled_ac_on", "scheduled_ac_off",
+		"start_scheduled_grid_charge", "start_scheduled_load_discharge",
+		"restart", "self_test", "fault_reset":
+		return true
+	}
+	return false
+}
+
 func decodePendingCommand(sn string, raw []byte) (*mqtt.DeviceCommand, error) {
 	var queued struct {
 		Command    string                 `json:"command"`
@@ -198,8 +211,13 @@ func decodePendingCommand(sn string, raw []byte) (*mqtt.DeviceCommand, error) {
 	if queued.Command == "" {
 		return nil, fmt.Errorf("queued command is required")
 	}
+	// Older business services may already have queued a time-sensitive
+	// action. Reconnecting cannot revalidate its original preconditions.
+	if requiresLiveValidation(queued.Command) {
+		return nil, fmt.Errorf("queued command %s requires live validation", queued.Command)
+	}
 	now := time.Now().Unix()
-	if (queued.ExpiresAt > 0 && now > queued.ExpiresAt) ||
+	if (queued.ExpiresAt > 0 && now >= queued.ExpiresAt) ||
 		(queued.ExpiresAt == 0 && queued.CreatedAt > 0 && now-queued.CreatedAt > 300) {
 		return nil, fmt.Errorf("queued command %s has expired", queued.TaskID)
 	}
@@ -244,9 +262,8 @@ func normalizeCommandResultPayload(sn string, payload []byte) ([]byte, error) {
 		}
 	}
 
-	if _, exists := body["sn"]; !exists {
-		body["sn"], _ = json.Marshal(sn)
-	}
+	// MQTT routing identifies the device; payload fields cannot override it.
+	body["sn"], _ = json.Marshal(sn)
 	if rawResult, ok := body["result"]; ok {
 		var resultString string
 		if json.Unmarshal(rawResult, &resultString) != nil {

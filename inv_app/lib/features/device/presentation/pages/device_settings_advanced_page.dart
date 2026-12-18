@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
@@ -6,6 +5,8 @@ import 'package:inv_app/core/theme/app_theme.dart';
 import 'package:inv_app/core/services/service_locator.dart';
 import 'package:inv_app/core/theme/csergy_assets.dart';
 import 'package:inv_app/core/utils/api_response.dart';
+import 'package:inv_app/core/utils/device_command_state.dart';
+import 'package:inv_app/features/device/domain/services/device_command_receipt.dart';
 import 'package:inv_app/core/widgets/skeleton_widgets.dart';
 import 'package:inv_app/core/widgets/xiaoshuo_state_panel.dart';
 import 'package:inv_app/features/device/domain/entities/config_schema.dart';
@@ -46,6 +47,53 @@ class _DeviceSettingsAdvancedPageState
   bool _applying = false;
   bool _reading = false;
   DateTime? _lastReadAt;
+  bool _restarting = false;
+  Set<String> _commands = {};
+  bool get _busy => _reading || _applying || _restarting;
+  String get _path => '/devices/by-sn/${Uri.encodeComponent(widget.sn)}';
+
+  Future<Set<String>> _loadCommands() async {
+    final response = await getIt<Dio>().get('$_path/control-capabilities');
+    final commands = enabledDeviceCommands(
+      unwrapApiResponse<List<dynamic>>(
+        response.data,
+        validate: (value) => value is List,
+        expected: 'device capabilities',
+      ),
+    );
+    if (mounted) setState(() => _commands = commands);
+    return commands;
+  }
+
+  Future<Map<String, dynamic>> _snapshot() async {
+    final response = await getIt<Dio>().get('$_path/control-state');
+    return unwrapApiResponse<Map<String, dynamic>>(
+      response.data,
+      validate: (value) => value is Map<String, dynamic>,
+      expected: 'device configuration',
+    );
+  }
+
+  void _notice(String text, Color color) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..removeCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(text), backgroundColor: color));
+  }
+
+  void _showSnapshot(Map<String, dynamic> state) {
+    final edits = {
+      for (final item in _pending.entries)
+        if (_isModified(item.key)) item.key: item.value,
+    };
+    final reported = state['reported'];
+    _original = reported is Map ? Map<String, dynamic>.from(reported) : {};
+    _pending = {..._original, ...edits};
+    _configUnreported = _original.isEmpty;
+    _lastReadAt = _configUnreported
+        ? null
+        : DateTime.tryParse(state['reported_at']?.toString() ?? '')?.toLocal();
+  }
 
   /// 设备尚未实际回报配置（reported 空且 sync_status 为 unknown）
   bool _configUnreported = false;
@@ -66,19 +114,15 @@ class _DeviceSettingsAdvancedPageState
     });
     final dio = getIt<Dio>();
     try {
-      final results = await Future.wait([
-        dio.get('/devices/by-sn/${widget.sn}/config-schema'),
-        dio.get('/devices/by-sn/${widget.sn}/control-state'),
-      ]);
+      final (schemaResponse, state, _) = await (
+        dio.get('$_path/config-schema'),
+        _snapshot(),
+        _loadCommands(),
+      ).wait;
       final schemaList = unwrapApiResponse<List<dynamic>>(
-        results[0].data,
+        schemaResponse.data,
         validate: (v) => v is List,
         expected: 'an array of config schema',
-      );
-      final state = unwrapApiResponse<Map<String, dynamic>>(
-        results[1].data,
-        validate: (v) => v is Map<String, dynamic>,
-        expected: 'an object',
       );
       final schemas = <String, ConfigParamSchema>{};
       for (final item in schemaList) {
@@ -87,18 +131,15 @@ class _DeviceSettingsAdvancedPageState
           if (s.paramKey.isNotEmpty) schemas[s.paramKey] = s;
         }
       }
-      // 基线用 reported 优先：设备真实值优先，未被设备回报的键回退 desired
-      final values = mergeControlStateReportedFirst(state);
       if (!mounted) return;
       setState(() {
         _schemaMap = schemas;
-        _original = Map.from(values);
-        _pending = Map.from(values);
-        _configUnreported = !controlStateHasReported(state);
+        _showSnapshot(state);
         _loading = false;
       });
-      // 自动发送 query_config 读取设备实际配置
-      _readDeviceConfig();
+      if (_commands.contains('query_config')) {
+        await _readDeviceConfig(baseline: state);
+      }
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -108,81 +149,89 @@ class _DeviceSettingsAdvancedPageState
     }
   }
 
-  /// 仅刷新 control-state。返回最新 control-state，失败返回 null。
-  Future<Map<String, dynamic>?> _refreshState() async {
-    try {
-      final dio = getIt<Dio>();
-      final res = await dio.get('/devices/by-sn/${widget.sn}/control-state');
-      final state = unwrapApiResponse<Map<String, dynamic>>(
-        res.data,
-        validate: (v) => v is Map<String, dynamic>,
-        expected: 'an object',
-      );
-      final values = mergeControlStateReportedFirst(state);
-      if (!mounted) return state;
-      setState(() {
-        _original = Map.from(values);
-        _pending = Map.from(values);
-        _configUnreported = !controlStateHasReported(state);
-      });
-      return state;
-    } catch (_) {
-      // 刷新失败静默
-    }
-    return null;
-  }
-
-  /// 发送 query_config 命令读取设备当前配置
-  Future<void> _readDeviceConfig() async {
-    if (_reading) return;
+  Future<void> _readDeviceConfig({Map<String, dynamic>? baseline}) async {
+    if (_busy || !_commands.contains('query_config')) return;
     setState(() => _reading = true);
     final l10n = AppLocalizations.of(context)!;
-
+    String? taskId;
     try {
       final dio = getIt<Dio>();
-      // 发送 query_config 命令
-      final response = await dio.post(
-        '/devices/by-sn/${widget.sn}/control',
-        data: {'command': 'query_config', 'params': {}},
-      );
-      unwrapApiResponse<Map<String, dynamic>>(
-        response.data,
-        validate: (value) =>
-            value is Map<String, dynamic> && value['task_id'] is String,
-        expected: 'an object containing task_id',
-      );
-
-      // 等待设备响应后刷新状态（给设备 2 秒处理时间）
-      await Future.delayed(const Duration(seconds: 2));
-      final refreshed = await _refreshState();
-
+      final before = baseline ?? await _snapshot();
+      final previous =
+          DateTime.tryParse(before['reported_at']?.toString() ?? '');
       if (!mounted) return;
-      final reported = refreshed != null && controlStateHasReported(refreshed);
-      setState(() {
-        _reading = false;
-        _lastReadAt = DateTime.now();
-        _configUnreported = !reported;
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            reported
-                ? l10n.str('settings_read_success')
-                : l10n.str('settings_read_no_report'),
-          ),
-          backgroundColor: reported ? AppColors.success : AppColors.warning,
-          duration: const Duration(seconds: 2),
-        ),
+      final dispatch =
+          await dispatchDeviceCommand(dio, widget.sn, 'query_config', {});
+      if (!mounted) return;
+      taskId = dispatch.taskId;
+      if (dispatch.uncertain) {
+        _notice(
+          l10n.str('control_tracking_unknown', {'id': taskId}),
+          AppColors.warning,
+        );
+      }
+      final timer = Stopwatch()..start();
+      var acknowledged = false;
+      for (var i = 0;
+          i < 15 && timer.elapsed < const Duration(seconds: 30);
+          i++) {
+        await Future<void>.delayed(const Duration(seconds: 2));
+        if (!mounted) return;
+        Map<String, dynamic>? current;
+        try {
+          current = await _snapshot();
+        } on DioException catch (error) {
+          if ((error.response?.statusCode ?? 500) < 500) rethrow;
+        }
+        if (!mounted) return;
+        final time =
+            DateTime.tryParse(current?['reported_at']?.toString() ?? '');
+        if (current != null &&
+            time != null &&
+            (previous == null || time.isAfter(previous)) &&
+            current['reported'] is Map &&
+            (current['reported'] as Map).isNotEmpty) {
+          final snapshot = current;
+          setState(() => _showSnapshot(snapshot));
+          _notice(l10n.str('settings_read_success'), AppColors.success);
+          return;
+        }
+        if (!acknowledged && i % 2 == 0) {
+          Map<String, dynamic>? record;
+          try {
+            record = await fetchCommandReceipt(dio, widget.sn, taskId);
+          } on DioException catch (error) {
+            if ((error.response?.statusCode ?? 500) < 500) rethrow;
+          }
+          if (!mounted) return;
+          if (record == null) continue;
+          final status = deviceCommandStatus(record);
+          if (const {'failed', 'rejected', 'cancelled'}.contains(status)) {
+            _notice(
+              '${l10n.str('settings_query_rejected')} · $taskId',
+              AppColors.error,
+            );
+            return;
+          }
+          acknowledged = isSuccessfulDeviceCommand(status);
+        }
+      }
+      final reason = acknowledged
+          ? 'settings_query_no_snapshot'
+          : 'control_result_unknown';
+      _notice(
+        '${l10n.str(reason)} · $taskId',
+        AppColors.warning,
       );
     } catch (_) {
-      if (!mounted) return;
-      setState(() => _reading = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(l10n.str('settings_read_failed')),
-          backgroundColor: AppColors.warning,
-        ),
+      _notice(
+        taskId == null
+            ? l10n.str('settings_read_failed')
+            : '${l10n.str('control_result_unknown')} · $taskId',
+        AppColors.warning,
       );
+    } finally {
+      if (mounted) setState(() => _reading = false);
     }
   }
 
@@ -196,6 +245,7 @@ class _DeviceSettingsAdvancedPageState
       _pending.containsKey(key) && _pending[key] != _original[key];
 
   void _requestChange(ConfigParamSchema schema, dynamic newValue) {
+    if (_busy || !_commands.contains(schema.paramKey)) return;
     if (schema.needsModalConfirm) {
       _showModalConfirm(schema, newValue);
       return;
@@ -211,8 +261,11 @@ class _DeviceSettingsAdvancedPageState
       builder: (ctx) => AlertDialog(
         title: Row(
           children: [
-            Icon(Icons.warning_amber_rounded,
-                color: AppColors.warning, size: 24.sp,),
+            Icon(
+              Icons.warning_amber_rounded,
+              color: AppColors.warning,
+              size: 24.sp,
+            ),
             SizedBox(width: 8.w),
             Expanded(child: Text(l10n.str('config_confirm_title'))),
           ],
@@ -237,6 +290,7 @@ class _DeviceSettingsAdvancedPageState
 
   /// 应用修改：按 param_key 逐条下发独立命令（与 Web 远程设置一致）
   Future<void> _applyChanges() async {
+    if (_busy) return;
     final l10n = AppLocalizations.of(context)!;
     final paramsToWrite = <String, dynamic>{};
     for (final entry in _pending.entries) {
@@ -248,71 +302,124 @@ class _DeviceSettingsAdvancedPageState
 
     setState(() => _applying = true);
     try {
+      final commands = await _loadCommands();
+      if (!mounted) return;
+      if (!commands.containsAll(paramsToWrite.keys)) {
+        _notice(
+          l10n.str('control_action_unavailable'),
+          AppColors.warning,
+        );
+        return;
+      }
       await applyConfigParamWrites(
         dio: getIt<Dio>(),
         sn: widget.sn,
         changes: paramsToWrite,
-      );
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-            content: Text(l10n.settingSetSuccess),
-            backgroundColor: AppColors.success,),
-      );
-      setState(() {
-        _original = Map.from(_pending);
-        _applying = false;
-      });
-      _refreshState();
-    } catch (e) {
-      if (!mounted) return;
-      final detail = e is ApiBusinessException
-          ? e.message
-          : (e is FormatException ? e.message : null);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            detail == null || detail.isEmpty
-                ? l10n.settingSetFailed
-                : '${l10n.settingSetFailed}: $detail',
-          ),
-          backgroundColor: AppColors.error,
+        verifyReadback: true,
+        isActive: () => mounted,
+        onDeliveryUnknown: (id) => _notice(
+          l10n.str('control_tracking_unknown', {'id': id}),
+          AppColors.warning,
         ),
+        onVerified: (key, _) {
+          if (mounted) setState(() => _pending[key] = _original[key]);
+        },
       );
-      setState(() => _applying = false);
+      if (!mounted) return;
+      _notice(l10n.str('control_applied'), AppColors.success);
+    } on ConfigParamWriteFailure catch (error) {
+      if (!mounted) return;
+      final status = error.outcome ?? 'failed';
+      final rejected =
+          const {'failed', 'rejected', 'cancelled'}.contains(status);
+      if (!rejected) {
+        setState(() => _pending[error.paramKey] = _original[error.paramKey]);
+      }
+      final task = error.taskId == null ? '' : ' · ${error.taskId}';
+      _notice(
+        '${error.paramKey}$task · ${l10n.str(deviceCommandStatusLabel(status))}',
+        rejected ? AppColors.error : AppColors.warning,
+      );
+    } catch (_) {
+      _notice(
+        l10n.settingSetFailed,
+        AppColors.error,
+      );
+    } finally {
+      if (mounted) {
+        try {
+          final state = await _snapshot();
+          if (mounted) setState(() => _showSnapshot(state));
+        } catch (_) {
+          // Preserve the last device snapshot and any unsent edits.
+        }
+        if (mounted) setState(() => _applying = false);
+      }
     }
   }
 
-  /// 发送单命令（restart 等）
   Future<void> _sendSingleCommand(String command) async {
+    if (_busy || !_commands.contains(command)) return;
     final l10n = AppLocalizations.of(context)!;
+    setState(() => _restarting = true);
+    String? id;
+    var attempted = false;
     try {
+      final commands = await _loadCommands();
+      if (!mounted) return;
+      if (!commands.contains(command)) {
+        _notice(
+          l10n.str('control_action_unavailable'),
+          AppColors.warning,
+        );
+        return;
+      }
       final dio = getIt<Dio>();
-      final response = await dio.post(
-        '/devices/by-sn/${widget.sn}/control',
-        data: {'command': command, 'params': {}},
+      attempted = true;
+      final dispatch = await dispatchDeviceCommand(dio, widget.sn, command, {});
+      if (!mounted) return;
+      id = dispatch.taskId;
+      _notice(
+        dispatch.uncertain
+            ? l10n.str('control_tracking_unknown', {'id': id})
+            : '${l10n.str('control_waiting_execution')} · $id',
+        AppColors.warning,
       );
-      unwrapApiResponse<Map<String, dynamic>>(
-        response.data,
-        validate: (value) =>
-            value is Map<String, dynamic> && value['task_id'] is String,
-        expected: 'an object containing task_id',
+      final result = await waitForCommandReceipt(
+        dio,
+        widget.sn,
+        id,
+        isActive: () => mounted,
       );
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: Text(l10n.commandSent),
-              backgroundColor: AppColors.success,),
+      if (!mounted || result == null) return;
+      final status = result.status;
+      final color = isSuccessfulDeviceCommand(status)
+          ? AppColors.success
+          : const {'failed', 'rejected', 'cancelled'}.contains(status)
+              ? AppColors.error
+              : AppColors.warning;
+      _notice('${l10n.str(deviceCommandStatusLabel(status))} · $id', color);
+    } catch (error) {
+      if (!attempted) {
+        _notice(
+          l10n.str('control_action_unavailable'),
+          AppColors.warning,
         );
+        return;
       }
-    } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: Text(l10n.settingSetFailed),
-              backgroundColor: AppColors.error,),
-        );
-      }
+      final body = error is DioException ? error.response?.data : null;
+      final rejected = id == null &&
+          body is Map &&
+          body['reject_code'] != null &&
+          body['reject_code'] != 'DELIVERY_UNKNOWN';
+      _notice(
+        rejected
+            ? l10n.str('control_execution_failed')
+            : '${l10n.str('control_result_unknown')}${id == null ? '' : ' · $id'}',
+        rejected ? AppColors.error : AppColors.warning,
+      );
+    } finally {
+      if (mounted) setState(() => _restarting = false);
     }
   }
 
@@ -323,16 +430,21 @@ class _DeviceSettingsAdvancedPageState
       builder: (ctx) => AlertDialog(
         title: Row(
           children: [
-            Icon(Icons.warning_amber_rounded,
-                color: AppColors.error, size: 24.sp,),
+            Icon(
+              Icons.warning_amber_rounded,
+              color: AppColors.error,
+              size: 24.sp,
+            ),
             SizedBox(width: 8.w),
             Expanded(child: Text(l10n.settingForceConfirmTitle)),
           ],
         ),
-        content: Text(l10n.str(confirmKey)),
+        content: Text('${widget.sn}\n${l10n.str(confirmKey)}'),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(ctx), child: Text(l10n.cancel),),
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(l10n.cancel),
+          ),
           FilledButton(
             style: FilledButton.styleFrom(backgroundColor: AppColors.error),
             onPressed: () {
@@ -357,8 +469,11 @@ class _DeviceSettingsAdvancedPageState
       builder: (ctx) => AlertDialog(
         title: Row(
           children: [
-            Icon(Icons.warning_amber_rounded,
-                color: AppColors.error, size: 24.sp,),
+            Icon(
+              Icons.warning_amber_rounded,
+              color: AppColors.error,
+              size: 24.sp,
+            ),
             SizedBox(width: 8.w),
             Expanded(child: Text(l10n.settingForceConfirmTitle)),
           ],
@@ -366,7 +481,9 @@ class _DeviceSettingsAdvancedPageState
         content: Text(l10n.str(confirmKey)),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(ctx), child: Text(l10n.cancel),),
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(l10n.cancel),
+          ),
           FilledButton(
             style: FilledButton.styleFrom(backgroundColor: AppColors.error),
             onPressed: () {
@@ -409,7 +526,9 @@ class _DeviceSettingsAdvancedPageState
                   )
                 : const Icon(Icons.download_rounded, size: 22),
             tooltip: l10n.str('settings_read_device'),
-            onPressed: _reading ? null : _readDeviceConfig,
+            onPressed: _busy || !_commands.contains('query_config')
+                ? null
+                : _readDeviceConfig,
           ),
         ],
       ),
@@ -481,16 +600,20 @@ class _DeviceSettingsAdvancedPageState
       color: AppColors.warning.withValues(alpha: 0.12),
       child: Row(
         children: [
-          Icon(Icons.warning_amber_rounded,
-              size: 16.sp, color: AppColors.warning,),
+          Icon(
+            Icons.warning_amber_rounded,
+            size: 16.sp,
+            color: AppColors.warning,
+          ),
           SizedBox(width: 8.w),
           Expanded(
             child: Text(
               l10n.str('settings_not_reported_hint'),
               style: TextStyle(
-                  fontSize: 12.sp,
-                  color: AppColors.warning,
-                  fontWeight: FontWeight.w500,),
+                fontSize: 12.sp,
+                color: AppColors.warning,
+                fontWeight: FontWeight.w500,
+              ),
             ),
           ),
         ],
@@ -510,15 +633,18 @@ class _DeviceSettingsAdvancedPageState
             width: 16.w,
             height: 16.w,
             child: const CircularProgressIndicator(
-                strokeWidth: 2, color: AppColors.primary,),
+              strokeWidth: 2,
+              color: AppColors.primary,
+            ),
           ),
           SizedBox(width: 10.w),
           Text(
             l10n.str('settings_reading_device'),
             style: TextStyle(
-                fontSize: 13.sp,
-                color: AppColors.primary,
-                fontWeight: FontWeight.w500,),
+              fontSize: 13.sp,
+              color: AppColors.primary,
+              fontWeight: FontWeight.w500,
+            ),
           ),
         ],
       ),
@@ -536,8 +662,11 @@ class _DeviceSettingsAdvancedPageState
       ),
       child: Row(
         children: [
-          Icon(Icons.info_outline_rounded,
-              size: 18.w, color: AppColors.primary,),
+          Icon(
+            Icons.info_outline_rounded,
+            size: 18.w,
+            color: AppColors.primary,
+          ),
           SizedBox(width: 10.w),
           Expanded(
             child: Column(
@@ -552,8 +681,9 @@ class _DeviceSettingsAdvancedPageState
                   Text(
                     '${l10n.str("settings_last_read")}: ${_formatTime(_lastReadAt!)}',
                     style: TextStyle(
-                        fontSize: 11.sp,
-                        color: AppColor.textSecondary(context),),
+                      fontSize: 11.sp,
+                      color: AppColor.textSecondary(context),
+                    ),
                   ),
                 ],
               ],
@@ -561,10 +691,14 @@ class _DeviceSettingsAdvancedPageState
           ),
           // 手动读取按钮
           TextButton.icon(
-            onPressed: _reading ? null : _readDeviceConfig,
+            onPressed: _busy || !_commands.contains('query_config')
+                ? null
+                : _readDeviceConfig,
             icon: Icon(Icons.refresh_rounded, size: 16.sp),
-            label: Text(l10n.str('settings_read_device'),
-                style: TextStyle(fontSize: 12.sp),),
+            label: Text(
+              l10n.str('settings_read_device'),
+              style: TextStyle(fontSize: 12.sp),
+            ),
             style: TextButton.styleFrom(
               padding: EdgeInsets.symmetric(horizontal: 8.w, vertical: 4.h),
               minimumSize: Size.zero,
@@ -634,6 +768,7 @@ class _DeviceSettingsAdvancedPageState
                   schema: schemas[i],
                   value: _pending[schemas[i].paramKey],
                   modified: _isModified(schemas[i].paramKey),
+                  disabled: _busy || !_commands.contains(schemas[i].paramKey),
                   onRequestChange: (v) => _requestChange(schemas[i], v),
                 ),
               ),
@@ -668,7 +803,7 @@ class _DeviceSettingsAdvancedPageState
                 borderRadius: BorderRadius.circular(8.r),
               ),
               child: Text(
-                '$_modifiedCount ${l10n.str("settings_no_changes").split("暂无")[0]}',
+                l10n.str('param_modified_count', {'count': '$_modifiedCount'}),
                 style: TextStyle(
                   fontSize: 13.sp,
                   fontWeight: FontWeight.w600,
@@ -679,7 +814,7 @@ class _DeviceSettingsAdvancedPageState
             SizedBox(width: 12.w),
             Expanded(
               child: FilledButton(
-                onPressed: _applying ? null : _applyChanges,
+                onPressed: _busy ? null : _applyChanges,
                 style: FilledButton.styleFrom(
                   padding: EdgeInsets.symmetric(vertical: 14.h),
                   shape: RoundedRectangleBorder(
@@ -691,11 +826,17 @@ class _DeviceSettingsAdvancedPageState
                         width: 20.w,
                         height: 20.w,
                         child: const CircularProgressIndicator(
-                            strokeWidth: 2, color: Colors.white,),
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
                       )
-                    : Text(l10n.applyChanges,
+                    : Text(
+                        l10n.applyChanges,
                         style: TextStyle(
-                            fontSize: 15.sp, fontWeight: FontWeight.w600,),),
+                          fontSize: 15.sp,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
               ),
             ),
           ],
@@ -713,7 +854,9 @@ class _DeviceSettingsAdvancedPageState
           l10n.str('settings_write_hint'),
           textAlign: TextAlign.center,
           style: TextStyle(
-              fontSize: 12.sp, color: AppColor.textSecondary(context),),
+            fontSize: 12.sp,
+            color: AppColor.textSecondary(context),
+          ),
         ),
       ),
     );
@@ -740,15 +883,19 @@ class _DeviceSettingsAdvancedPageState
         children: [
           Row(
             children: [
-              Icon(Icons.warning_amber_rounded,
-                  color: AppColors.error, size: 18.sp,),
+              Icon(
+                Icons.warning_amber_rounded,
+                color: AppColors.error,
+                size: 18.sp,
+              ),
               SizedBox(width: 6.w),
               Text(
                 l10n.str('settings_dangerous_zone'),
                 style: TextStyle(
-                    fontSize: 14.sp,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.error,),
+                  fontSize: 14.sp,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.error,
+                ),
               ),
             ],
           ),
@@ -756,11 +903,14 @@ class _DeviceSettingsAdvancedPageState
           Text(
             l10n.settingAdvancedHint,
             style: TextStyle(
-                fontSize: 12.sp, color: AppColor.textSecondary(context),),
+              fontSize: 12.sp,
+              color: AppColor.textSecondary(context),
+            ),
           ),
           SizedBox(height: 12.h),
           _buildDangerousSwitch(
             l10n,
+            command: 'force_charge',
             label: l10n.str('setting_force_charge'),
             confirmKey: 'setting_force_charge_confirm',
             value: configBoolIsOn(_pending['force_charge']),
@@ -769,6 +919,7 @@ class _DeviceSettingsAdvancedPageState
           Divider(height: 16.h),
           _buildDangerousSwitch(
             l10n,
+            command: 'force_discharge',
             label: l10n.str('setting_force_discharge'),
             confirmKey: 'setting_force_discharge_confirm',
             value: configBoolIsOn(_pending['force_discharge']),
@@ -785,10 +936,15 @@ class _DeviceSettingsAdvancedPageState
                 side: BorderSide(color: AppColors.error.withValues(alpha: 0.5)),
                 padding: EdgeInsets.symmetric(vertical: 12.h),
                 shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10.r),),
+                  borderRadius: BorderRadius.circular(10.r),
+                ),
               ),
-              onPressed: () =>
-                  _showDangerousConfirm('setting_restart_confirm', 'restart'),
+              onPressed: _busy || !_commands.contains('restart')
+                  ? null
+                  : () => _showDangerousConfirm(
+                        'setting_restart_confirm',
+                        'restart',
+                      ),
             ),
           ),
         ],
@@ -800,6 +956,7 @@ class _DeviceSettingsAdvancedPageState
     AppLocalizations l10n, {
     required String label,
     required String confirmKey,
+    required String command,
     required bool value,
     required ValueChanged<bool> onConfirm,
   }) {
@@ -809,16 +966,19 @@ class _DeviceSettingsAdvancedPageState
           child: Text(
             label,
             style: TextStyle(
-                fontSize: 14.sp,
-                fontWeight: FontWeight.w500,
-                color: AppColors.error,),
+              fontSize: 14.sp,
+              fontWeight: FontWeight.w500,
+              color: AppColors.error,
+            ),
           ),
         ),
         Switch(
           value: value,
           activeThumbColor: AppColors.error,
-          onChanged: (v) =>
-              _showDangerousConfirmWithCallback(confirmKey, v, onConfirm),
+          onChanged: _busy || !_commands.contains(command)
+              ? null
+              : (v) =>
+                  _showDangerousConfirmWithCallback(confirmKey, v, onConfirm),
         ),
       ],
     );

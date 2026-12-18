@@ -1,7 +1,10 @@
 package handler
 
 import (
+	"errors"
+	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"inv-api-server/internal/middleware"
@@ -10,162 +13,180 @@ import (
 	"inv-api-server/pkg/response"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 )
 
 type EnergyScheduleHandler struct {
 	scheduleService *service.EnergyScheduleService
+	deviceService   *service.DeviceService
+	advisor         *service.EnergyScheduleAdvisor
 }
 
-func NewEnergyScheduleHandler(scheduleService *service.EnergyScheduleService) *EnergyScheduleHandler {
-	return &EnergyScheduleHandler{scheduleService: scheduleService}
+func NewEnergyScheduleHandler(schedules *service.EnergyScheduleService, devices *service.DeviceService, advisor *service.EnergyScheduleAdvisor) *EnergyScheduleHandler {
+	return &EnergyScheduleHandler{scheduleService: schedules, deviceService: devices, advisor: advisor}
 }
 
-// GetSchedule GET /devices/:sn/energy-schedule
+func (h *EnergyScheduleHandler) authorize(c *gin.Context, write bool) (bool, bool) {
+	ctx, sn := c.Request.Context(), c.Param("sn")
+	userID := middleware.GetUserID(c)
+	admin := middleware.GetIsSystemAdmin(c)
+	if userID <= 0 || (!admin && !h.deviceService.HasPermission(ctx, userID, sn)) {
+		c.JSON(http.StatusForbidden, response.Response{Code: 403, Message: "permission denied"})
+		return false, false
+	}
+	canEdit := admin || h.deviceService.HasControlPermission(ctx, userID, sn)
+	if write && !canEdit {
+		c.JSON(http.StatusForbidden, response.Response{Code: 403, Message: "permission denied"})
+		return false, false
+	}
+	return canEdit, true
+}
+
 func (h *EnergyScheduleHandler) GetSchedule(c *gin.Context) {
-	sn := c.Param("sn")
-	if sn == "" {
-		response.Error(c, 400, "设备 SN 不能为空")
+	canEdit, allowed := h.authorize(c, false)
+	if !allowed {
 		return
 	}
-
-	schedule, err := h.scheduleService.GetSchedule(c.Request.Context(), sn)
+	schedule, err := h.scheduleService.GetSchedule(c.Request.Context(), c.Param("sn"))
 	if err != nil {
-		response.Error(c, 500, "查询能源计划失败")
+		response.InternalError(c, "could not read energy schedule", err)
 		return
 	}
-	if schedule == nil {
-		// 返回默认空计划
-		schedule = &repository.EnergySchedule{
-			DeviceSN: sn,
-			Timezone: "Asia/Shanghai",
-			Revision: 0,
-			Enabled:  true,
-			Periods:  []map[string]interface{}{},
-		}
-	}
-
-	response.Success(c, schedule)
+	h.scheduleReply(c, schedule, canEdit)
 }
 
-// UpdateSchedule PUT /devices/:sn/energy-schedule（读 If-Match header 实现乐观锁）
-func (h *EnergyScheduleHandler) UpdateSchedule(c *gin.Context) {
-	sn := c.Param("sn")
-	if sn == "" {
-		response.Error(c, 400, "设备 SN 不能为空")
+func (h *EnergyScheduleHandler) scheduleReply(c *gin.Context, schedule *repository.EnergySchedule, canEdit bool) {
+	view, err := h.scheduleService.View(c.Request.Context(), c.Param("sn"), schedule, canEdit)
+	if err != nil {
+		response.HandleError(c, err)
 		return
 	}
+	c.Header("ETag", strconv.FormatInt(view.Revision, 10))
+	response.Success(c, view)
+}
 
+func (h *EnergyScheduleHandler) UpdateSchedule(c *gin.Context) {
+	canEdit, allowed := h.authorize(c, true)
+	if !allowed {
+		return
+	}
+	revision, err := strconv.ParseInt(strings.Trim(c.GetHeader("If-Match"), "\""), 10, 64)
+	if err != nil || revision < 0 {
+		response.BadRequest(c, "valid If-Match revision is required")
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64*1024)
 	var req repository.UpsertScheduleReq
 	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Error(c, 400, "请求参数无效: "+err.Error())
+		response.BadRequest(c, "invalid energy schedule")
 		return
-	}
-
-	if req.Timezone == "" {
-		req.Timezone = "Asia/Shanghai"
 	}
 	if req.Periods == nil {
-		req.Periods = []map[string]interface{}{}
-	}
-
-	// 从 If-Match header 读取客户端持有的 revision
-	ifMatch := c.GetHeader("If-Match")
-	expectedRevision, err := strconv.ParseInt(ifMatch, 10, 64)
-	if err != nil {
-		response.Error(c, 400, "If-Match header 缺失或无效，需提供当前 revision")
+		response.BadRequest(c, "periods are required")
 		return
 	}
-
 	req.UpdatedBy = middleware.GetUserID(c)
-
-	result, err := h.scheduleService.UpdateSchedule(c.Request.Context(), sn, req, expectedRevision)
+	schedule, err := h.scheduleService.UpdateSchedule(c.Request.Context(), c.Param("sn"), req, revision)
 	if err != nil {
-		response.Error(c, 500, err.Error())
+		response.HandleError(c, err)
 		return
 	}
-
-	// 在响应 header 中返回新的 revision
-	c.Header("ETag", strconv.FormatInt(result.Revision, 10))
-	response.Success(c, result)
+	h.scheduleReply(c, schedule, canEdit)
 }
 
-// CreateOverride POST /devices/:sn/control-overrides
-func (h *EnergyScheduleHandler) CreateOverride(c *gin.Context) {
-	sn := c.Param("sn")
-	if sn == "" {
-		response.Error(c, 400, "设备 SN 不能为空")
+func (h *EnergyScheduleHandler) GetAdvice(c *gin.Context) {
+	if _, allowed := h.authorize(c, false); !allowed {
 		return
 	}
+	ctx, sn := c.Request.Context(), c.Param("sn")
+	schedule, err := h.scheduleService.GetSchedule(ctx, sn)
+	if err != nil {
+		response.InternalError(c, "could not read energy plan inputs", err)
+		return
+	}
+	var settings *repository.EnergyScheduleSettings
+	var zone string
+	var periods []map[string]interface{}
+	if schedule != nil {
+		settings = schedule.Settings
+		zone = schedule.Timezone
+		periods = schedule.Periods
+	}
+	advice, err := h.advisor.GetDisplayAdvice(ctx, sn, zone, settings, periods)
+	if err != nil {
+		response.InternalError(c, "could not calculate energy advice", err)
+		return
+	}
+	response.Success(c, advice)
+}
 
+func (h *EnergyScheduleHandler) GetRuns(c *gin.Context) {
+	if _, allowed := h.authorize(c, false); !allowed {
+		return
+	}
+	runs, err := h.scheduleService.Runs(c.Request.Context(), c.Param("sn"))
+	if err != nil {
+		response.InternalError(c, "could not read energy schedule history", err)
+		return
+	}
+	response.Success(c, runs)
+}
+
+func (h *EnergyScheduleHandler) CreateOverride(c *gin.Context) {
+	if _, allowed := h.authorize(c, true); !allowed {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
 	var req repository.CreateOverrideReq
 	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Error(c, 400, "请求参数无效: "+err.Error())
+		response.BadRequest(c, "invalid pause")
 		return
 	}
-
-	if req.Domain == "" {
-		response.Error(c, 400, "domain 不能为空")
+	paused, ok := req.Value["paused"].(bool)
+	now := time.Now()
+	if req.Domain != "schedule" || !ok || !paused || len(req.Value) != 1 || req.TaskID != nil ||
+		!req.ExpiresAt.After(now) || req.ExpiresAt.After(now.Add(24*time.Hour)) {
+		response.BadRequest(c, "schedule pause must expire within 24 hours")
 		return
 	}
-	if req.Value == nil {
-		response.Error(c, 400, "value 不能为空")
-		return
-	}
-	if req.ExpiresAt.IsZero() {
-		response.Error(c, 400, "expires_at 不能为空")
-		return
-	}
-	if req.ExpiresAt.Before(time.Now()) {
-		response.Error(c, 400, "expires_at 不能是过去时间")
-		return
-	}
-
 	req.CreatedBy = middleware.GetUserID(c)
-
-	override, err := h.scheduleService.CreateOverride(c.Request.Context(), sn, req)
+	override, err := h.scheduleService.CreateOverride(c.Request.Context(), c.Param("sn"), req)
 	if err != nil {
-		response.Error(c, 500, "创建临时覆盖失败")
+		response.HandleError(c, err)
 		return
 	}
-
 	response.Success(c, override)
 }
 
-// ListOverrides GET /devices/:sn/control-overrides
 func (h *EnergyScheduleHandler) ListOverrides(c *gin.Context) {
-	sn := c.Param("sn")
-	if sn == "" {
-		response.Error(c, 400, "设备 SN 不能为空")
+	if _, allowed := h.authorize(c, false); !allowed {
 		return
 	}
-
-	overrides, err := h.scheduleService.ListActiveOverrides(c.Request.Context(), sn)
+	overrides, err := h.scheduleService.ListActiveOverrides(c.Request.Context(), c.Param("sn"))
 	if err != nil {
-		response.Error(c, 500, "查询临时覆盖列表失败")
+		response.HandleError(c, err)
 		return
 	}
-
 	response.Success(c, overrides)
 }
 
-// CancelOverride DELETE /devices/:sn/control-overrides/:id
 func (h *EnergyScheduleHandler) CancelOverride(c *gin.Context) {
-	sn := c.Param("sn")
-	if sn == "" {
-		response.Error(c, 400, "设备 SN 不能为空")
+	if _, allowed := h.authorize(c, true); !allowed {
 		return
 	}
-
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		response.BadRequest(c, "invalid pause id")
+		return
+	}
+	err = h.scheduleService.CancelOverride(c.Request.Context(), c.Param("sn"), id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		response.NotFound(c, "override not found")
+		return
+	}
 	if err != nil {
-		response.Error(c, 400, "无效的覆盖 ID")
+		response.HandleError(c, err)
 		return
 	}
-
-	if err := h.scheduleService.CancelOverride(c.Request.Context(), sn, id); err != nil {
-		response.Error(c, 500, "取消临时覆盖失败")
-		return
-	}
-
-	response.SuccessWithMessage(c, "临时覆盖已取消", nil)
+	response.Success(c, nil)
 }

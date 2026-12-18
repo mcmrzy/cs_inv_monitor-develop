@@ -5,12 +5,16 @@
  *   VITE_API_BASE=https://api.example.com/api/v1
  *   VITE_WS_BASE=wss://api.example.com/ws
  *
- * 未注入时回退到同源相对路径（本地开发、单域部署、单元测试均不受影响）。
+ * VITE_DIRECT_IP_HOST 指定直连源站入口，访问该 IP 时使用同源网关。
+ * 未注入服务地址时也使用同源相对路径。
  */
 
-export const API_BASE: string = import.meta.env.VITE_API_BASE || '/api/v1'
+const directIpHost = import.meta.env.VITE_DIRECT_IP_HOST
+const useSameOrigin = Boolean(directIpHost && globalThis.location?.hostname === directIpHost)
 
-export const WS_BASE: string = import.meta.env.VITE_WS_BASE || '/ws'
+export const API_BASE: string = (!useSameOrigin && import.meta.env.VITE_API_BASE) || '/api/v1'
+
+export const WS_BASE: string = (!useSameOrigin && import.meta.env.VITE_WS_BASE) || '/ws'
 
 /** API 域名源（如 https://api.example.com），未注入时返回空字符串 */
 function apiOrigin(): string {

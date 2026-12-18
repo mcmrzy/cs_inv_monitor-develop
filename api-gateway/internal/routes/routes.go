@@ -141,6 +141,8 @@ func registerAPIRoutes(publicGroup, userGroup, adminGroup *gin.RouterGroup, p *p
 	publicGroup.GET("/api/v1/ota/app/latest", p.Handler())
 	// 公开站点配置：域名等部署信息（下载域/Web 前端域），客户端与下载页启动时拉取。
 	publicGroup.GET("/api/v1/config/public", p.Handler())
+	publicGroup.GET("/api/v1/config/endpoints/v1/app", p.Handler())
+	publicGroup.GET("/api/v1/config/endpoints/v1/panel/:sn", p.Handler())
 	publicGroup.Any("/api/v1/captcha/*action", p.Handler())
 	publicGroup.Any("/uploads/*action", p.Handler())
 	publicGroup.Any("/firmware/*action", p.Handler())
@@ -247,6 +249,8 @@ func registerAPIRoutes(publicGroup, userGroup, adminGroup *gin.RouterGroup, p *p
 	adminGroup.Any("/api/v1/admin/logs", p.Handler())
 	adminGroup.Any("/api/v1/admin/logs/*action", p.Handler())
 	adminGroup.Any("/api/v1/admin/system-health", p.Handler())
+	adminGroup.Any("/api/v1/admin/endpoint-migrations", p.Handler())
+	adminGroup.Any("/api/v1/admin/endpoint-migrations/*action", p.Handler())
 	adminGroup.GET("/api/v1/admin/runtime-monitor", p.Handler())
 	adminGroup.Any("/api/v1/admin/system-config", p.Handler())
 	adminGroup.Any("/api/v1/admin/operation-stats", p.Handler())

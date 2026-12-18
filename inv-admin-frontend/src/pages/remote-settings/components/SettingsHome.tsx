@@ -3,7 +3,7 @@
 // 点击展开该模块全部设置项（v1 平铺字段行：左侧标签、右侧控件，行间分隔线，无需再逐项展开）。
 
 import React, { useState } from 'react'
-import { Typography, Spin, Collapse, Empty, Alert, Input } from 'antd'
+import { Typography, Spin, Collapse, Empty, Alert, Input, Checkbox, Space } from 'antd'
 import {
   ControlOutlined, ExperimentOutlined, ThunderboltOutlined,
   ExportOutlined, PoweroffOutlined, BulbOutlined, ToolOutlined, AlertOutlined,
@@ -68,11 +68,11 @@ const SettingsHome: React.FC<SettingsHomeProps> = ({ cfg, loading, onOpenAdvance
   const [search, setSearch] = useState('')
   const query = search.trim().toLowerCase()
   const available = new Set(cfg.schemaItems
-    .filter(({ param_key, catalog_access }) => catalog_access || cfg.isVisible(cfg.getMeta(param_key)))
+    .filter(({ param_key, catalog_access }) => (catalog_access && !param_key.startsWith('set_soc_')) || cfg.isVisible(cfg.getMeta(param_key)))
     .sort((a, b) => a.sort_order - b.sort_order || a.param_key.localeCompare(b.param_key))
     .map(({ param_key }) => param_key))
   for (const [key, value] of Object.entries(cfg.reported)) {
-    if (!cfg.schemaMap.has(key) && ['number', 'boolean', 'string'].includes(typeof value)) available.add(key)
+    if (!cfg.schemaMap.has(key) && !(cfg.lead && key.startsWith('set_soc_')) && ['number', 'boolean', 'string'].includes(typeof value)) available.add(key)
   }
   const sections = [...MODULES, ...EXTRA_MODULES].map((module) => ({
     module,
@@ -83,11 +83,12 @@ const SettingsHome: React.FC<SettingsHomeProps> = ({ cfg, loading, onOpenAdvance
     const id = MODULE_FOR_GROUP[field?.sub_group ?? ''] ?? MODULE_FOR_GROUP[field?.group_code ?? ''] ?? 'other'
     sections.find(({ module }) => module.id === id)?.keys.push(key)
   }
+  const [editableOnly, setEditableOnly] = useState(false)
+  const editable = new Set(sections.flatMap(({ keys }) => keys.filter(cfg.editable)))
   const matches = sections.map(({ module, keys }) => ({
     module,
-    keys: !query || t(module.nameKey).toLowerCase().includes(query)
-      ? keys
-      : keys.filter((key) => `${cfg.fieldLabel(key)} ${key}`.toLowerCase().includes(query)),
+    keys: keys.filter((key) => (!editableOnly || editable.has(key)) &&
+      (!query || t(module.nameKey).toLowerCase().includes(query) || `${cfg.fieldLabel(key)} ${key}`.toLowerCase().includes(query))),
   })).filter(({ keys }) => keys.length > 0)
 
   return (
@@ -109,6 +110,7 @@ const SettingsHome: React.FC<SettingsHomeProps> = ({ cfg, loading, onOpenAdvance
       )}
 
       {sections.some(({ keys }) => keys.length > 0) && (
+        <Space wrap style={{ marginBottom: 12, width: '100%' }}>
         <Input
           type="search"
           aria-label={t('remote3.searchSettings')}
@@ -117,8 +119,12 @@ const SettingsHome: React.FC<SettingsHomeProps> = ({ cfg, loading, onOpenAdvance
           allowClear
           value={search}
           onChange={(event) => setSearch(event.target.value)}
-          style={{ maxWidth: 420, marginBottom: 12 }}
+          style={{ width: 'min(360px, 100%)' }}
         />
+        <Checkbox checked={editableOnly} onChange={(e) => setEditableOnly(e.target.checked)}>
+          {t('remote.editableOnly')} ({editable.size})
+        </Checkbox>
+        </Space>
       )}
       {matches.length > 0 ? (
         <Collapse
@@ -153,7 +159,7 @@ const SettingsHome: React.FC<SettingsHomeProps> = ({ cfg, loading, onOpenAdvance
         !loading && (
           <Empty
             description={
-              query ? t('remote3.noMatchingSettings') : cfg.modelCommandsMissing
+              editableOnly && !editable.size ? t('remote.noEditable') : query ? t('remote3.noMatchingSettings') : cfg.modelCommandsMissing
                 ? t('remote.schema.emptyModelCommands')
                 : t('remote3.moduleEmpty')
             }

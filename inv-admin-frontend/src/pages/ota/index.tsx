@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
-import { buildFirmwareUploadFormData } from './firmwareUpload'
+import BatchResults from '@/components/BatchResults'
+import { otaResults } from './otaResults'
+import { buildFirmwareUploadFormData, cvteProfile } from './firmwareUpload'
 import {
   Tabs,
   Button,
@@ -50,7 +52,6 @@ import {
   CheckCircleOutlined,
   CloseCircleOutlined,
   ClockCircleOutlined,
-  FileOutlined,
   DesktopOutlined,
 } from '@ant-design/icons'
 import type { ProColumns } from '@ant-design/pro-components'
@@ -59,7 +60,7 @@ import type { UploadProps } from 'antd'
 import { otaApi, createOtaIdempotencyKey } from '@/services/otaApi'
 import { modelApi } from '@/services/modelApi'
 import { queryKeys } from '@/utils/queryKeys'
-import type { Firmware, FirmwarePublishRequest, FirmwareResource, DeviceUpgrade, UpgradeTask, OTATaskCandidate } from '@/types'
+import type { Firmware, FirmwarePublishRequest, DeviceUpgrade, UpgradeTask, OTATaskCandidate } from '@/types'
 import useAuthStore from '@/stores/authStore'
 import useTranslation from '@/hooks/useTranslation'
 import QueryErrorAlert from '@/components/QueryErrorAlert'
@@ -68,10 +69,10 @@ import useTimezoneStore from '@/stores/timezoneStore'
 import {
   canAccessOtaTab,
   canMutateOta,
+  canControlDeviceFirmware,
   resolveOtaTab,
-  type OtaTabKey,
 } from '@/router/routeAccess'
-import { firmwareModuleLabel, sanitizeLegacyFirmwareLabel } from './firmwarePresentation'
+import { firmwareModelLabel, unifiedPanelScope, firmwareModuleLabel, isStableRollbackTarget, sanitizeLegacyFirmwareLabel, type RollbackResource } from './firmwarePresentation'
 import DeviceFirmwareUpgradeTab from './DeviceFirmwareUpgradeTab'
 import UpgradeHistoryTab from './UpgradeHistoryTab'
 import FirmwarePublishModal from './components/FirmwarePublishModal'
@@ -91,6 +92,8 @@ function formatFileSize(bytes: number): string {
 }
 
 interface FirmwareFormValues {
+  cvteMain?: string
+  cvteSub?: string
   model: string
   targetChip: string
   version: string
@@ -223,11 +226,15 @@ const UpgradeTasksTab: React.FC = () => {
   const [rolloutPercent, setRolloutPercent] = useState(100)
   const [taskName, setTaskName] = useState('')
   const [detailTaskId, setDetailTaskId] = useState<number | string | null>(null)
+  const canRollback = canControlDeviceFirmware(isSystemAdmin, hasAnyPermission)
+  const [detailTab, setDetailTab] = useState<'results' | 'progress'>('progress')
   const [detailOpen, setDetailOpen] = useState(false)
+  const [retryScope, setRetryScope] = useState<string[] | null>(null)
 
   // 固件回退 Modal（独立模块，替代 package 回退）
   const [rollbackOpen, setRollbackOpen] = useState(false)
-  const [rollbackSn, setRollbackSn] = useState('')
+  const [rollbackDevice, setRollbackDevice] = useState<DeviceUpgrade | null>(null)
+  const rollbackSn = rollbackDevice?.device_sn ?? ''
   const [rollbackFirmwareId, setRollbackFirmwareId] = useState<number | null>(null)
   const [forceReason, setForceReason] = useState('')
 
@@ -278,7 +285,7 @@ const UpgradeTasksTab: React.FC = () => {
   })
 
   // The server owns device authorization and firmware availability.
-  const { data: candidateData, isLoading: candidatesLoading, error: candidateError, refetch: refetchCandidates } = useQuery({
+  const { data: candidateData, isLoading: candidatesLoading, isFetching: refreshingCandidates, error: candidateError, refetch: refetchCandidates } = useQuery({
     queryKey: ['ota', 'task-candidates', selectedFirmwareId],
     queryFn: () => otaApi.getTaskCandidates(selectedFirmwareId!).then((r) => {
       const payload = r.data?.data ?? r.data ?? {}
@@ -289,14 +296,17 @@ const UpgradeTasksTab: React.FC = () => {
       }
     }),
     enabled: createOpen && !!selectedFirmwareId,
+    refetchOnMount: 'always',
+    staleTime: 0,
   })
   // Stable identities: the pruning effect below depends on both collections.
   // Upgradable rows come first, otherwise an excluded-only first page reads as
   // "no devices" even though the firmware has candidates.
   const candidates = useMemo(() => {
-    const items = candidateData?.items ?? NO_CANDIDATES
+    const all = candidateData?.items ?? NO_CANDIDATES
+    const items = retryScope ? all.filter((row) => retryScope.includes(row.sn)) : all
     return [...items].sort((a, b) => Number(b.eligible) - Number(a.eligible))
-  }, [candidateData])
+  }, [candidateData, retryScope])
   const eligibleCandidates = useMemo(() => candidates.filter((c) => c.eligible), [candidates])
   const { data: taskDevices = [], isLoading: devicesLoading, error: taskDevicesError, refetch: refetchTaskDevices } = useQuery({
     queryKey: queryKeys.ota.taskDevices(detailTaskId ?? 0),
@@ -333,11 +343,20 @@ const UpgradeTasksTab: React.FC = () => {
     onError: () => message.error(t('ota.taskCancelError')),
   })
 
-  const retryMutation = useMutation({
-    mutationFn: (id: number | string) => otaApi.retryTask(id),
-    onSuccess: () => { message.success(t('ota.taskRetried')); invalidate() },
-    onError: () => message.error(t('ota.taskRetryError')),
-  })
+  const batch = useMemo(() => otaResults(taskDevices, detailTaskId), [taskDevices, detailTaskId])
+
+  const prepareRetry = (sns: string[]) => {
+    if (!batch.firmwareID || !canCreate || !canControl || !sns.length || taskDevicesError) return
+    if (!sns.every((sn) => batch.rows.some((row) => row.sn === sn && row.retryable))) return
+    resetCreateForm()
+    setDetailOpen(false)
+    setSelectedFirmwareId(batch.firmwareID)
+    setRetryScope(sns)
+    setSelectedDeviceSns(sns)
+    setTaskName(t('ota.retry') + ' #' + detailTaskId)
+    setCurrentStep(1)
+    setCreateOpen(true)
+  }
 
   const deleteMutation = useMutation({
     mutationFn: (id: number | string) => otaApi.deleteTask(id),
@@ -351,7 +370,7 @@ const UpgradeTasksTab: React.FC = () => {
     onSuccess: () => {
       message.success(t('ota.triggerSuccess'))
       setRollbackOpen(false)
-      setRollbackSn('')
+      setRollbackDevice(null)
       setRollbackFirmwareId(null)
       setForceReason('')
       invalidate()
@@ -366,15 +385,15 @@ const UpgradeTasksTab: React.FC = () => {
     },
   })
 
-  const openRollbackModal = (sn: string) => {
-    setRollbackSn(sn)
+  const openRollbackModal = (device: DeviceUpgrade) => {
+    setRollbackDevice(device)
     setRollbackFirmwareId(null)
     setForceReason('')
     setRollbackOpen(true)
   }
 
   const handleRollback = () => {
-    if (!rollbackSn || !rollbackFirmwareId) {
+    if (!canRollback || refreshingRollback || rollbackResourcesError || !rollbackSn || !rollbackFirmwareId || !rollbackOptions.some((fw) => fw.value === rollbackFirmwareId)) {
       message.warning(t('ota.selectFirmwareToUpgrade'))
       return
     }
@@ -395,9 +414,11 @@ const UpgradeTasksTab: React.FC = () => {
     setScheduledAt('')
     setRolloutPercent(100)
     setTaskName('')
+    setRetryScope(null)
   }
 
   const handleSubmitTask = () => {
+    if (!canCreate || (retryScope && !canControl) || refreshingCandidates || candidateError) return
     if (selectedDeviceSns.length === 0) { message.warning(t('ota.pleaseSelectDevice')); return }
     if (selectedDeviceSns.some((sn) => !eligibleCandidates.some((d) => d.sn === sn))) {
       message.warning(t('ota.deviceSelectionChanged')); return
@@ -418,13 +439,13 @@ const UpgradeTasksTab: React.FC = () => {
 
   // Deep links and changing the firmware cannot preserve incompatible selections.
   useEffect(() => {
-    if (!selectedFirmwareId) return
+    if (!selectedFirmwareId || !candidateData || refreshingCandidates || candidateError) return
     setSelectedDeviceSns((sns) => {
       const kept = sns.filter((sn) => eligibleCandidates.some((d) => d.sn === sn))
       // Returning the same array avoids a render loop while the list is loading.
       return kept.length === sns.length ? sns : kept
     })
-  }, [selectedFirmwareId, eligibleCandidates])
+  }, [selectedFirmwareId, eligibleCandidates, candidateData, refreshingCandidates, candidateError])
 
   const targetVersion = useMemo(() => {
     if (selectedFirmwareId) {
@@ -436,7 +457,7 @@ const UpgradeTasksTab: React.FC = () => {
 
   const canNext = () => {
     if (currentStep === 0) return !!selectedFirmwareId
-    if (currentStep === 1) return selectedDeviceSns.length > 0
+    if (currentStep === 1) return !refreshingCandidates && !candidateError && selectedDeviceSns.length > 0
     return true
   }
 
@@ -456,7 +477,7 @@ const UpgradeTasksTab: React.FC = () => {
         </Tag>
       ),
     },
-    { title: t('ota.model'), dataIndex: 'model', key: 'model', width: 100 },
+    { title: t('ota.model'), dataIndex: 'model', key: 'model', width: 140, render: (_, record) => firmwareModelLabel(record.model, t) },
     { title: t('ota.targetVersion'), dataIndex: 'target_version', key: 'target_version', width: 110 },
     { title: t('ota.deviceTotal'), dataIndex: 'total_devices', key: 'total_devices', width: 80 },
     {
@@ -539,28 +560,9 @@ const UpgradeTasksTab: React.FC = () => {
       title: t('common.operation'), key: 'action', width: 280, fixed: 'right',
       render: (_: any, r: UpgradeTask) => (
         <Space size={4}>
-          <Button type="link" size="small" onClick={() => { setDetailTaskId(r.id); setDetailOpen(true) }}>
+          <Button type="link" size="small" onClick={() => { setDetailTab('progress'); setDetailTaskId(r.id); setDetailOpen(true) }}>
             {t('ota.detail')}
           </Button>
-          {canControl && r.status === 'completed' && (
-            <Button
-              type="link"
-              size="small"
-              icon={<RollbackOutlined />}
-              onClick={() => {
-                otaApi.getTaskDevices(r.id).then((res) => {
-                  const devices = res.data?.data?.items ?? []
-                  if (devices.length > 0) {
-                    openRollbackModal(devices[0].device_sn)
-                  } else {
-                    message.warning(t('ota.taskHasNoDevices'))
-                  }
-                })
-              }}
-            >
-              {t('ota.rollbackFirmware')}
-            </Button>
-          )}
           {canControl && (r.status === 'pending' || r.status === 'draft') && (
             <Popconfirm title={t('ota.confirmExecuteTask')} onConfirm={() => executeMutation.mutate(r.id)}>
               <Button type="link" size="small" icon={<RocketOutlined />}>{t('ota.execute')}</Button>
@@ -571,10 +573,9 @@ const UpgradeTasksTab: React.FC = () => {
               <Button type="link" size="small" danger icon={<StopOutlined />}>{t('ota.cancel')}</Button>
             </Popconfirm>
           )}
-          {canControl && (r.status === 'failed' || r.status === 'partial_success') && (
-            <Popconfirm title={t('ota.confirmRetryTask')} onConfirm={() => retryMutation.mutate(r.id)}>
-              <Button type="link" size="small" icon={<RedoOutlined />}>{t('ota.retry')}</Button>
-            </Popconfirm>
+          {canControl && canCreate && r.task_type === 'single' && (r.status === 'failed' || r.status === 'partial_success') && (
+            <Button type="link" size="small" icon={<RedoOutlined />}
+              onClick={() => { setDetailTab('results'); setDetailTaskId(r.id); setDetailOpen(true) }}>{t('ota.retry')}</Button>
           )}
           {canDelete && ['completed', 'cancelled', 'failed', 'draft'].includes(r.status) && (
             <Popconfirm title={t('ota.confirmDeleteTaskNew')} onConfirm={() => deleteMutation.mutate(r.id)}>
@@ -619,6 +620,13 @@ const UpgradeTasksTab: React.FC = () => {
       title: t('ota.errorInfo'), dataIndex: 'error_message', key: 'error_message', width: 240, ellipsis: true,
       render: (_: any, record: DeviceUpgrade) => record.error_message || '-',
     },
+    {
+      title: t('common.operation'), key: 'rollback', width: 120, fixed: 'right', hideInTable: !canRollback,
+      render: (_, device) => canRollback && device.status === 'success' && device.target_chip && !device.upgrade_package_id
+        ? <Button type="link" size="small" icon={<RollbackOutlined />} onClick={() => openRollbackModal(device)}>
+            {t('ota.rollbackFirmware')}
+          </Button> : '—',
+    },
   ]
 
   const queryFailure = [
@@ -630,22 +638,24 @@ const UpgradeTasksTab: React.FC = () => {
   ].find((item) => item.error)
 
   const publishedFirmwareOptions = firmwareList
-    .filter((fw) => (fw.release_status || 'published') === 'published')
+    .filter((fw) => (fw.release_status || 'published') === 'published' && fw.rollout_percent !== 0)
     .map((fw) => ({
-      label: `${sanitizeLegacyFirmwareLabel(fw.model) || fw.model} · ${firmwareModuleLabel(fw.target_chip, t)} · ${fw.version}`,
+      label: `${firmwareModelLabel(sanitizeLegacyFirmwareLabel(fw.model) || fw.model, t)} · ${firmwareModuleLabel(fw.target_chip, t)} · ${fw.version}`,
       value: Number(fw.id),
     }))
 
-  const { data: rollbackResources = [], error: rollbackResourcesError, refetch: refetchRollbackResources } = useQuery({
-    queryKey: ['ota', 'firmwareResources', rollbackSn],
+  const { data: rollbackResources = [], isFetching: refreshingRollback, error: rollbackResourcesError, refetch: refetchRollbackResources } = useQuery({
+    queryKey: ['ota', 'firmwareResources', rollbackSn, rollbackDevice?.target_chip],
     queryFn: async () => {
-      const res = await otaApi.getFirmwareResources(rollbackSn)
+      const res = await otaApi.getFirmwareResources(rollbackSn, rollbackDevice?.target_chip)
       const data = res.data?.data ?? res.data
-      return (Array.isArray(data) ? data : data?.items ?? []) as FirmwareResource[]
+      return (Array.isArray(data) ? data : data?.items ?? []) as RollbackResource[]
     },
     enabled: rollbackOpen && !!rollbackSn,
   })
-  const rollbackOptions = rollbackResources.map((fw) => ({
+  const rollbackOptions = rollbackResources.filter((fw) =>
+    isStableRollbackTarget(fw, rollbackDevice?.target_chip, rollbackDevice?.firmware_version, rollbackDevice?.firmware_id)
+  ).map((fw) => ({
     value: Number(fw.id), label: `${firmwareModuleLabel(fw.target_chip, t)} · ${fw.version}`,
   }))
 
@@ -733,9 +743,9 @@ const UpgradeTasksTab: React.FC = () => {
         destroyOnClose
         footer={[
           <Button key="cancel" onClick={resetCreateForm}>{t('ota.cancel')}</Button>,
-          currentStep > 0 && <Button key="prev" onClick={() => setCurrentStep(currentStep - 1)}>{t('ota.prev')}</Button>,
+          currentStep > (retryScope ? 1 : 0) && <Button key="prev" onClick={() => setCurrentStep(currentStep - 1)}>{t('ota.prev')}</Button>,
           currentStep < 2 && <Button key="next" type="primary" disabled={!canNext()} onClick={() => setCurrentStep(currentStep + 1)}>{t('ota.next')}</Button>,
-          currentStep === 2 && <Button key="submit" type="primary" loading={createMutation.isPending} onClick={handleSubmitTask}>{t('ota.submit')}</Button>,
+          currentStep === 2 && <Button key="submit" type="primary" loading={createMutation.isPending} disabled={refreshingCandidates || !!candidateError || !selectedDeviceSns.length} onClick={handleSubmitTask}>{t('ota.submit')}</Button>,
         ].filter(Boolean)}
       >
         <Steps
@@ -769,7 +779,7 @@ const UpgradeTasksTab: React.FC = () => {
             </Form.Item>
             {targetModel && (
               <Descriptions column={2} size="small" bordered>
-                <Descriptions.Item label={t('ota.model')}>{targetModel}</Descriptions.Item>
+                <Descriptions.Item label={t('ota.model')}>{firmwareModelLabel(targetModel, t)}</Descriptions.Item>
                 <Descriptions.Item label={t('ota.targetVersion')}>{targetVersion}</Descriptions.Item>
               </Descriptions>
             )}
@@ -782,7 +792,7 @@ const UpgradeTasksTab: React.FC = () => {
               type="info"
               showIcon
               style={{ marginBottom: 12 }}
-              message={t('ota.taskCandidateHint', { eligible: candidateData?.eligibleCount ?? 0, excluded: candidateData?.excludedCount ?? 0 })}
+              message={t('ota.taskCandidateHint', { eligible: eligibleCandidates.length, excluded: (retryScope?.length ?? candidates.length) - eligibleCandidates.length })}
             />
             <div style={{ marginBottom: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span>{t('ota.selectedCount', { count: selectedDeviceSns.length })}</span>
@@ -864,7 +874,7 @@ const UpgradeTasksTab: React.FC = () => {
             <Divider />
             <Descriptions title={t('ota.taskSummary')} column={2} size="small" bordered>
               <Descriptions.Item label={t('ota.taskName')}>{taskName || '-'}</Descriptions.Item>
-              <Descriptions.Item label={t('ota.model')}>{targetModel}</Descriptions.Item>
+              <Descriptions.Item label={t('ota.model')}>{firmwareModelLabel(targetModel, t)}</Descriptions.Item>
               <Descriptions.Item label={t('ota.targetVersion')}>{targetVersion}</Descriptions.Item>
               <Descriptions.Item label={t('ota.selectedDevicesCount')}>{selectedDeviceSns.length}</Descriptions.Item>
               <Descriptions.Item label={t('ota.executeMode')}>
@@ -884,7 +894,15 @@ const UpgradeTasksTab: React.FC = () => {
         destroyOnClose
         extra={<Button icon={<ReloadOutlined />} size="small" onClick={() => queryClient.invalidateQueries({ queryKey: queryKeys.ota.taskDevices(detailTaskId ?? 0) })} />}
       >
-        <ProTable<DeviceUpgrade>
+        <Tabs key={detailTaskId ?? 0} activeKey={detailTab} onChange={(key) => setDetailTab(key === 'results' ? 'results' : 'progress')} items={[
+          { key: 'results', label: t('ota.batchResults'), children:
+            <BatchResults rows={batch.rows} name={'ota-' + detailTaskId}
+              busy={devicesLoading || !!taskDevicesError}
+              onRetry={canCreate && canControl && batch.firmwareID && tasksData.some((task) =>
+                task.id === detailTaskId && task.task_type === 'single' && ['failed', 'partial_success'].includes(task.status))
+                ? prepareRetry : undefined}
+            /> },
+          { key: 'progress', label: t('ota.progress'), children: <ProTable<DeviceUpgrade>
           rowKey={(r) => `${r.device_sn}-${r.firmware_id}`}
           columns={detailColumns}
           dataSource={taskDevices}
@@ -893,19 +911,20 @@ const UpgradeTasksTab: React.FC = () => {
           search={false}
           scroll={{ x: 1120 }}
           pagination={false}
-        />
+        /> },
+        ]} />
       </Drawer>
 
       {/* 独立模块固件回退 Modal */}
       <Modal
         title={t('ota.rollbackFirmware')}
         open={rollbackOpen}
-        onCancel={() => { setRollbackOpen(false); setRollbackSn(''); setRollbackFirmwareId(null); setForceReason('') }}
+        onCancel={() => { setRollbackOpen(false); setRollbackDevice(null); setRollbackFirmwareId(null); setForceReason('') }}
         onOk={handleRollback}
         confirmLoading={rollbackMutation.isPending}
         width={500}
         destroyOnClose
-        okButtonProps={{ disabled: !canControl }}
+        okButtonProps={{ disabled: !canRollback || refreshingRollback || !rollbackFirmwareId || !!rollbackResourcesError || !rollbackOptions.some((fw) => fw.value === rollbackFirmwareId) }}
       >
         <Alert
           message={t('ota.rollbackInstructions')}
@@ -962,6 +981,12 @@ const FirmwareTab: React.FC = () => {
   const [uploading, setUploading] = useState(false)
   const [fileList, setFileList] = useState<any[]>([])
   const [form] = Form.useForm<FirmwareFormValues>()
+  const selectedModel = Form.useWatch('model', form)
+  const selectedChip = Form.useWatch('targetChip', form)
+  const modelCode = Array.isArray(selectedModel) ? selectedModel[0] : selectedModel
+  const unifiedPanel = modelCode === unifiedPanelScope
+  const cvte = cvteProfile(modelCode, selectedChip)
+  const versionRules = [{ required: true, pattern: /^(?!0\.0\.0$)(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])(?:\.(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])){2}$/, message: t('hw.cvteFormat') }]
   const [publishOpen, setPublishOpen] = useState(false)
   const [publishTarget, setPublishTarget] = useState<Firmware | null>(null)
 
@@ -1088,6 +1113,8 @@ const FirmwareTab: React.FC = () => {
         file: fileList[0].originFileObj,
         model: modelValue,
         targetChip: values.targetChip,
+        cvteMain: values.cvteMain,
+        cvteSub: values.cvteSub,
         changelog: values.changelog,
       })
       uploadMutation.mutate(formData)
@@ -1097,8 +1124,9 @@ const FirmwareTab: React.FC = () => {
   const modelOptions = useMemo(() => {
     const firmwareModels = allFirmwareList.map((fw) => fw.model).filter(Boolean)
     const deviceModelNames = deviceModels.map((m: any) => m.model_code || m.model_name).filter(Boolean)
-    return [...new Set([...firmwareModels, ...deviceModelNames])].map((m) => ({ label: m, value: m }))
-  }, [allFirmwareList, deviceModels])
+    return [...new Set([unifiedPanelScope, ...firmwareModels, ...deviceModelNames])]
+      .map((m) => ({ label: firmwareModelLabel(m, t), value: m }))
+  }, [allFirmwareList, deviceModels, t])
 
   const uploadProps: UploadProps = {
     accept: '.bin', maxCount: 1, fileList,
@@ -1120,7 +1148,7 @@ const FirmwareTab: React.FC = () => {
   const firmwareTotal = firmwareRes?.total ?? 0
 
   const columns: ProColumns<Firmware>[] = [
-    { title: t('ota.model'), dataIndex: 'model', key: 'model', width: 120 },
+    { title: t('ota.model'), dataIndex: 'model', key: 'model', width: 165, render: (_, record) => firmwareModelLabel(record.model, t) },
     {
       title: t('ota.module'), dataIndex: 'target_chip', key: 'target_chip', width: 120,
       render: (_, record: Firmware) => (
@@ -1138,8 +1166,12 @@ const FirmwareTab: React.FC = () => {
     {
       title: t('ota.subVersion'), dataIndex: 'version', key: 'version', width: 130,
       render: (_, record: Firmware) => (
-        <Space size={6}>
+        <Space direction="vertical" size={2}>
           <span>{record.version}</span>
+          {record.signature_state === 'verified' && <Tag color="green">{t('ota.signatureVerified', { version: record.security_version })}</Tag>}
+          {record.signature_state === 'pending' && <Tag color="blue">{t('ota.signaturePending')}</Tag>}
+          {record.signature_state === 'missing' && <Tag color="orange">{t('ota.signatureMissing')}</Tag>}
+          {record.signature_state === 'invalid' && <Tag color="red">{t('ota.signatureInvalid')}</Tag>}
         </Space>
       ),
     },
@@ -1168,6 +1200,7 @@ const FirmwareTab: React.FC = () => {
         const st = record.release_status || 'published'
         if (st !== 'published') return <span style={{ color: '#bfbfbf' }}>-</span>
         const pct = record.rollout_percent ?? 100
+        if (pct === 0) return <Tag color="orange">{t('ota.paused')}</Tag>
         const scope = record.rollout_type === 'device' ? t('ota.rolloutByDevice') : t('ota.rolloutAll')
         return (
           <Space direction="vertical" size={0}>
@@ -1192,6 +1225,7 @@ const FirmwareTab: React.FC = () => {
               <Button
                 type="link"
                 size="small"
+                disabled={record.signature_state === 'invalid'}
                 onClick={() => {
                   setPublishTarget(record)
                   setPublishOpen(true)
@@ -1241,7 +1275,7 @@ const FirmwareTab: React.FC = () => {
           <Col>
             <Select allowClear placeholder={t('ota.filterByModel')} style={{ width: 180 }} value={modelFilter}
               onChange={(val) => { setModelFilter(val); setPage(1) }}
-              options={[...new Set(firmwareData.map((d) => d.model))].map((m) => ({ label: m, value: m }))} />
+              options={modelOptions} />
           </Col>
           <Col>
             <Select allowClear placeholder={t('ota.filterByModule')} style={{ width: 140 }} value={chipFilter}
@@ -1283,20 +1317,36 @@ const FirmwareTab: React.FC = () => {
       <Modal title={t('ota.uploadFirmwareTitle')} open={uploadOpen}
         onCancel={() => { setUploadOpen(false); form.resetFields(); setFileList([]) }}
         onOk={handleUpload} confirmLoading={uploading} destroyOnClose width={560}>
-        <Form form={form} layout="vertical">
+        <Form form={form} layout="vertical" onValuesChange={(changed) => {
+          if ('model' in changed || 'targetChip' in changed) form.resetFields(['cvteMain', 'cvteSub'])
+          if (changed.model?.[0] === unifiedPanelScope) form.setFieldValue('targetChip', 'esp')
+        }}>
           <Form.Item name="model" label={t('ota.model')} rules={[{ required: true, message: t('ota.pleaseSelectOrInputModel') }]}>
             <Select showSearch allowClear mode="tags" maxCount={1} placeholder={t('ota.selectOrInputModel')} options={modelOptions}
-              filterOption={(input, option) => (option?.label as string)?.toLowerCase().includes(input.toLowerCase())} />
+              filterOption={(input, option) => {
+                const extra = option?.value === unifiedPanelScope ? ' CVTE 2KU 3KU 6KU 12KU PWR2KH12H1' : ''
+                return String((option?.label ?? '') + extra).toLowerCase().includes(input.toLowerCase())
+              }} />
           </Form.Item>
           <Form.Item name="targetChip" label={t('ota.module')} rules={[{ required: true, message: t('ota.pleaseSelectTargetChip') }]}>
             {/* 管理员上传需展示芯片型号括号，与用户侧「通信采集/系统中控」区分 */}
-            <Select placeholder={t('ota.pleaseSelectTargetChip')}>
+            <Select disabled={unifiedPanel} placeholder={t('ota.pleaseSelectTargetChip')}>
               <Select.Option value="esp">{t('ota.espChip')}</Select.Option>
               <Select.Option value="arm">{t('ota.armChip')}</Select.Option>
               <Select.Option value="dsp">{t('ota.dspChip')}</Select.Option>
               <Select.Option value="bms">{t('ota.bmsChip')}</Select.Option>
             </Select>
           </Form.Item>
+          {unifiedPanel && <Alert showIcon type="info" message={t('ota.unifiedPanelHint')} style={{ marginBottom: 16 }} />}
+          {cvte && <>
+            <Form.Item name="cvteMain" label={t(cvte === 'cvte6p' ? 'hw.cvteMain' : 'hw.cvteApp')}
+              extra={cvte !== 'cvte6p' && t('hw.cvteAppHint')} rules={versionRules} preserve={false}>
+              <Input maxLength={11} placeholder="x.y.z" />
+            </Form.Item>
+            {cvte === 'cvte6p' && <Form.Item name="cvteSub" label={t('hw.cvteSub')} rules={versionRules} preserve={false} extra={t('hw.cvteHint')}>
+              <Input maxLength={11} placeholder="x.y.z" />
+            </Form.Item>}
+          </>}
           <Form.Item name="changelog" label={t('ota.changelog')}><TextArea rows={3} placeholder={t('ota.inputChangelog')} /></Form.Item>
           <Form.Item label={t('ota.firmwareFile')}>
             <Dragger {...uploadProps}>
@@ -1324,7 +1374,7 @@ const FirmwareTab: React.FC = () => {
         {fwDevicesTarget && (
           <div>
             <Descriptions column={3} size="small" bordered style={{ marginBottom: 16 }}>
-              <Descriptions.Item label={t('ota.model')}>{fwDevicesTarget.model}</Descriptions.Item>
+              <Descriptions.Item label={t('ota.model')}>{firmwareModelLabel(fwDevicesTarget.model, t)}</Descriptions.Item>
               <Descriptions.Item label={t('ota.module')}>
                 <Tag>{firmwareModuleLabel(fwDevicesTarget.target_chip, t)}</Tag>
               </Descriptions.Item>
@@ -1374,6 +1424,7 @@ const AppVersionTab: React.FC = () => {
   const [rolloutTarget, setRolloutTarget] = useState<any>(null)
   const [rolloutPercent, setRolloutPercent] = useState<number>(100)
   const [form] = Form.useForm()
+  const uploadPercent = Form.useWatch('rolloutPercentage', form) ?? 0
 
   const { data: versionData = [], isLoading, error, refetch } = useQuery({
     queryKey: queryKeys.ota.appVersions(platformFilter ? { platform: platformFilter } : undefined),
@@ -1441,7 +1492,7 @@ const AppVersionTab: React.FC = () => {
       formData.append('changelog', values.changelog || '')
       formData.append('is_force', values.isForce ? 'true' : 'false')
       formData.append('min_supported_version', String(values.minSupportedVersion || 0))
-      formData.append('rollout_percentage', String(values.rolloutPercentage ?? 100))
+      formData.append('rollout_percentage', String(values.rolloutPercentage ?? 0))
       createMutation.mutate(formData)
     } catch { setUploading(false) }
   }
@@ -1456,7 +1507,7 @@ const AppVersionTab: React.FC = () => {
   }
 
   const openRolloutModal = (record: any) => {
-    setRolloutTarget(record); setRolloutPercent(record.rollout_percentage ?? 100); setRolloutModalOpen(true)
+    setRolloutTarget(record); setRolloutPercent(record.rollout_percentage ?? 0); setRolloutModalOpen(true)
   }
 
   const handleRollout = () => {
@@ -1504,7 +1555,8 @@ const AppVersionTab: React.FC = () => {
       title: t('ota.rolloutPercent'), dataIndex: 'rollout_percentage', key: 'rollout_percentage', width: 120,
       render: (_, record: any) => {
         if (record.is_rolled_back) return <Tag color="red">{t('ota.rolledBack')}</Tag>
-        const pct = record.rollout_percentage ?? 100
+        const pct = record.rollout_percentage ?? 0
+        if (pct === 0) return <Tag color="orange">{t('ota.paused')}</Tag>
         return <Space><Progress percent={pct} size="small" style={{ width: 60 }} /><span style={{ fontSize: 12 }}>{pct}%</span></Space>
       },
     },
@@ -1565,7 +1617,7 @@ const AppVersionTab: React.FC = () => {
         pagination={false} />
 
       <Modal title={t('ota.uploadApkTitle')} open={createOpen} onCancel={resetCreateForm}
-        onOk={handleCreate} okText={t('ota.uploadAndPublish')}
+        onOk={handleCreate} okText={t(uploadPercent === 0 ? 'ota.uploadPaused' : 'ota.uploadAndPublish')}
         confirmLoading={uploading || createMutation.isPending} destroyOnClose width={600}>
         <Form form={form} layout="vertical">
           <Alert type="info" showIcon style={{ marginBottom: 16 }} message={t('ota.apkAutoParseHint')} />
@@ -1596,7 +1648,7 @@ const AppVersionTab: React.FC = () => {
           <Form.Item name="changelog" label={t('ota.changelog')}><Input.TextArea rows={3} placeholder={t('ota.inputChangelog')} /></Form.Item>
           <Form.Item name="isForce" label={t('ota.forceUpdate')} valuePropName="checked"><Switch /></Form.Item>
           <Form.Item name="minSupportedVersion" label={t('ota.minVersion')}><InputNumber min={0} style={{ width: '100%' }} placeholder={t('ota.minVersionPlaceholder')} /></Form.Item>
-          <Form.Item name="rolloutPercentage" label={t('ota.rolloutPercent')} initialValue={100}>
+          <Form.Item name="rolloutPercentage" label={t('ota.rolloutPercent')} initialValue={0} extra={t('ota.appScopeHint')}>
             <Slider marks={ROLLOUT_MARKS} min={0} max={100} step={null} />
           </Form.Item>
         </Form>
@@ -1612,7 +1664,7 @@ const AppVersionTab: React.FC = () => {
             </p>
             <Slider marks={ROLLOUT_MARKS} min={0} max={100} step={null} value={rolloutPercent} onChange={setRolloutPercent} />
             <p style={{ marginTop: 16, color: '#999', fontSize: 13 }}>
-              {rolloutPercent === 100 ? t('ota.rolloutAllUsers') : t('ota.rolloutPercentDesc', { percent: rolloutPercent })}
+              {rolloutPercent === 0 ? t('ota.appScopeHint') : rolloutPercent === 100 ? t('ota.rolloutAllUsers') : t('ota.rolloutPercentDesc', { percent: rolloutPercent })}
             </p>
           </div>
         )}

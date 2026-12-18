@@ -35,6 +35,7 @@ type Client struct {
 	onCmdResult    func(sn string, payload []byte)
 	onAlarm        func(sn string, payload []byte)
 	onBindingQuery func(sn string, payload []byte) bool
+	onPanelQuery   func(sn string, payload []byte) bool
 }
 
 // DeviceStateUpdater abstracts the device state manager for the MQTT layer.
@@ -408,6 +409,15 @@ func (c *Client) Connect(ctx context.Context) error {
 			OnPublishReceived: []func(paho.PublishReceived) (bool, error){
 				func(pr paho.PublishReceived) (bool, error) {
 					topic := pr.Packet.Topic
+					// cs_inv/# also receives cloud commands echoed by the broker,
+					// including commands from another server instance. They cannot
+					// prove device liveness or keep an unresponsive device online.
+					if isServerCommandTopic(topic) {
+						return true, nil
+					}
+					if c.dispatchPanelRPC(topic, pr.Packet.Payload, pr.Packet.Retain) {
+						return true, nil
+					}
 					if c.dispatchBinding(topic, pr.Packet.Payload) {
 						return true, nil
 					}
@@ -624,6 +634,9 @@ func (c *Client) buildMqttPayload(cmd *DeviceCommand) map[string]interface{} {
 			if timestamp, ok := rawReq["t"]; ok {
 				payload["t"] = timestamp
 			}
+			if expiry, ok := rawReq["expires_at"]; ok {
+				payload["expires_at"] = expiry
+			}
 			if tid, ok := rawReq["task_id"].(string); ok {
 				taskID = tid
 			}
@@ -661,6 +674,18 @@ func (c *Client) Disconnect() {
 		logger.Error("Failed to disconnect MQTT", zap.Error(err))
 	}
 	logger.Info("MQTT client disconnected")
+}
+
+func isServerCommandTopic(topic string) bool {
+	parts := strings.Split(topic, "/")
+	if len(parts) >= 2 && parts[0] == "$share" {
+		parts = parts[2:]
+	}
+	if len(parts) < 3 || parts[0] != "cs_inv" || parts[1] == "" {
+		return false
+	}
+	return (len(parts) == 3 && parts[2] == "cmd") ||
+		(len(parts) == 4 && parts[2] == "ota" && parts[3] == "cmd")
 }
 
 func extractSN(topic string) string {
@@ -774,8 +799,10 @@ func isThreePhaseTopic(topic string) bool {
 
 // parseStatusOnline 从 status 消息的 payload 中解析 online 字段。
 // 兼容两种格式：
-//   信封格式 {"t":0,"v":2,"data":{"online":false}}（协议文档 LWT）
-//   平铺格式 {"online":false}（部分固件 LWT）
+//
+//	信封格式 {"t":0,"v":2,"data":{"online":false}}（协议文档 LWT）
+//	平铺格式 {"online":false}（部分固件 LWT）
+//
 // 两者都取不到或 JSON 解析失败时默认认为在线（收到消息本身说明设备还在）。
 func parseStatusOnline(payload []byte) bool {
 	var data map[string]interface{}

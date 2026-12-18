@@ -40,6 +40,92 @@ import QueryErrorAlert from '@/components/QueryErrorAlert'
 const { Title, Text } = Typography
 const { TextArea } = Input
 
+type Migration = {
+  revision: number
+  scope: 'panel' | 'app'
+  api_base_url?: string
+  mqtt_host?: string
+  mqtt_port?: number
+  app_percent?: number
+  paused_at?: string
+  targets?: { sn: string; status: string }[]
+}
+
+function EndpointMigrationsPanel() {
+  const { message } = App.useApp()
+  const queryClient = useQueryClient()
+  const [scope, setScope] = useState<'panel' | 'app'>('panel')
+  const [address, setAddress] = useState('')
+  const [port, setPort] = useState('8883')
+  const [appPercent, setAppPercent] = useState('5')
+  const [targets, setTargets] = useState('')
+  const key = ['endpoint-migrations']
+  const list = useQuery({
+    queryKey: key,
+    queryFn: async () => (await api.get('/admin/endpoint-migrations')).data.data as Migration[],
+    refetchInterval: 10000,
+  })
+  const mutate = useMutation({
+    mutationFn: (request: { path?: string; body?: object }) =>
+      api.post('/admin/endpoint-migrations' + (request.path ?? ''), request.body),
+    onSuccess: () => { void queryClient.invalidateQueries({ queryKey: key }); void message.success('操作已提交') },
+    onError: (error) => { void message.error(error.message) },
+  })
+  const create = () => {
+    mutate.mutate({ body: scope === 'app'
+      ? { scope, api_base_url: address.trim(), publish_app: true, app_percent: Number(appPercent) }
+      : { scope, mqtt_host: address.trim(), mqtt_port: Number(port), targets: targets.trim().split(/[\s,，]+/).filter(Boolean) } })
+  }
+  return (
+    <Card title="客户端域名迁移">
+      <Form layout="vertical">
+        <Form.Item label="客户端">
+          <Select value={scope} options={[{ value: 'panel', label: '面板 MQTT' }, { value: 'app', label: 'App API' }]}
+            onChange={(value) => { setScope(value); setAddress('') }} />
+        </Form.Item>
+        <Form.Item label={scope === 'panel' ? 'MQTT 主机名' : 'HTTPS API 地址'}>
+          <Input value={address} onChange={(event) => setAddress(event.target.value)}
+            placeholder={scope === 'panel' ? 'mqtt.my123.fun' : 'https://api.my123.fun/api/v1'} />
+        </Form.Item>
+        {scope === 'panel' ? <>
+          <Form.Item label="TLS 端口"><Input value={port} onChange={(event) => setPort(event.target.value)} /></Form.Item>
+          <Form.Item label="试点设备序列号"><TextArea value={targets} onChange={(event) => setTargets(event.target.value)} rows={3} /></Form.Item>
+        </> : <Form.Item label="App 灰度比例（%）">
+          <Input type="number" min={1} max={100} value={appPercent} onChange={(event) => setAppPercent(event.target.value)} />
+        </Form.Item>}
+        <Popconfirm title={scope === 'app' ? `向 ${appPercent}% 的支持迁移 App 发布此地址？` : '为指定设备创建迁移批次？'} onConfirm={create}>
+          <Button type="primary" disabled={!address.trim() || (scope === 'panel' && !targets.trim())} loading={mutate.isPending}>
+            {scope === 'app' ? '发布 App 迁移' : '创建面板批次'}
+          </Button>
+        </Popconfirm>
+      </Form>
+      {list.isError && <Alert type="error" message="迁移记录加载失败" />}
+      <Table<Migration> rowKey="revision" dataSource={list.data ?? []} loading={list.isLoading} pagination={false}
+        columns={[
+          { title: '版本', dataIndex: 'revision' },
+          { title: '新地址', render: (_, row) => row.api_base_url ?? `${row.mqtt_host}:${row.mqtt_port}` },
+          { title: 'App 灰度', render: (_, row) => row.app_percent ? `${row.app_percent}%` : '—' },
+          { title: '设备回执', render: (_, row) => (
+            <Space direction="vertical">
+              {row.targets?.map((target) => (
+                <Space key={target.sn}>
+                  <Text code>{target.sn}</Text><Tag>{target.status}</Tag>
+                  {!row.paused_at && (target.status === 'pending' || target.status === 'received') &&
+                    <Button size="small" disabled={mutate.isPending}
+                      onClick={() => mutate.mutate({ path: `/${row.revision}/send/${encodeURIComponent(target.sn)}` })}>MQTT 下发</Button>}
+                </Space>
+              ))}
+            </Space>
+          ) },
+          { title: '操作', render: (_, row) => row.paused_at ? '已暂停' :
+            <Popconfirm title="暂停此批次继续下发？" onConfirm={() => mutate.mutate({ path: `/${row.revision}/pause` })}>
+              <Button size="small" disabled={mutate.isPending}>暂停</Button>
+            </Popconfirm> },
+        ]} />
+    </Card>
+  )
+}
+
 interface FaqItem {
   q: string
   a: string
@@ -705,6 +791,7 @@ const SystemConfigPage: React.FC = () => {
         items={[
           { key: 'notifications', label: t('system.tabNotifications'), children: <NotificationsPanel /> },
           { key: 'domains', label: t('system.tabDomains'), children: <DomainsPanel /> },
+          { key: 'endpointMigrations', label: '客户端域名迁移', children: <EndpointMigrationsPanel /> },
           { key: 'helpDocs', label: t('system.tabHelpDocs'), children: <HelpDocsPanel /> },
           { key: 'emailTemplates', label: t('system.tabEmailTemplates'), children: <EmailTemplatesPanel /> },
         ]}

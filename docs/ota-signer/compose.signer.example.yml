@@ -1,0 +1,14 @@
+# Merge only after the host socket and service have passed the release check.
+services:
+  inv-api-server:
+    group_add:
+      - "${OTA_SIGNER_GID:?set the dedicated csergy-ota-client group ID}"
+    environment:
+      OTA_SIGNER_SOCKET: /run/csergy-ota/signer.sock
+    volumes:
+      - type: bind
+        source: /run/csergy-ota
+        target: /run/csergy-ota
+        read_only: true
+        bind:
+          create_host_path: false

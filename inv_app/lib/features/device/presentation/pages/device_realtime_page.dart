@@ -1,3 +1,7 @@
+import 'package:inv_app/features/device/presentation/widgets/modbus_panel_overview.dart';
+import 'package:inv_app/features/device/presentation/widgets/device_section_navigation.dart';
+import 'package:inv_app/features/device/presentation/widgets/device_connection_card.dart';
+import 'package:inv_app/features/device/presentation/widgets/device_settings_heading.dart';
 // 设备详情页 —— 实时监控与远程设置
 //
 // 结构：AppBar + 横幅区（MQTT 降级 / 数据滞后）+ TabBarView + 底部 Tab 栏（4 Tab）
@@ -15,16 +19,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:go_router/go_router.dart';
-import 'package:intl/intl.dart';
 import 'package:inv_app/core/theme/app_theme.dart';
 import 'package:inv_app/core/theme/csergy_assets.dart';
 import 'package:inv_app/core/widgets/xiaoshuo_state_panel.dart';
 import 'package:inv_app/core/widgets/skeleton_widgets.dart';
+import 'package:inv_app/core/widgets/settings_widgets.dart';
 import 'package:inv_app/core/services/service_locator.dart';
+import 'package:inv_app/core/services/ble/ble_device_manager.dart';
 import 'package:inv_app/core/services/realtime_data_service.dart';
 import 'package:inv_app/core/services/connection_mode_service.dart';
 import 'package:inv_app/features/device/presentation/bloc/device_bloc.dart';
 import 'package:inv_app/features/device/presentation/pages/device_settings_page.dart';
+import 'package:inv_app/features/device/presentation/pages/modbus_panel_page.dart';
 import 'package:inv_app/features/device/presentation/widgets/energy_dashboard_tabs.dart';
 import 'package:inv_app/core/entities/inverter_data.dart';
 import 'package:inv_app/core/utils/api_response.dart';
@@ -37,8 +43,14 @@ import 'package:inv_app/l10n/app_localizations.dart';
 class DeviceRealtimePage extends StatefulWidget {
   final String sn;
   final String type;
+  final bool openRemoteSettings;
 
-  const DeviceRealtimePage({super.key, required this.sn, required this.type});
+  const DeviceRealtimePage({
+    super.key,
+    required this.sn,
+    required this.type,
+    this.openRemoteSettings = false,
+  });
 
   @override
   State<DeviceRealtimePage> createState() => _DeviceRealtimePageState();
@@ -46,6 +58,59 @@ class DeviceRealtimePage extends StatefulWidget {
 
 class _DeviceRealtimePageState extends State<DeviceRealtimePage>
     with SingleTickerProviderStateMixin {
+  Widget _buildRealtimeTab() {
+    if (!_isModbusPanel) {
+      return RealtimeDataTab(data: _latest, footer: _buildProtocolEntry());
+    }
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final entry = SettingsCard(
+      [
+        SettingsValueRow(
+          icon: Icons.insights_outlined,
+          accent: AppColors.primary,
+          title: zh ? '完整运行参数' : 'All parameters',
+          onTap: () => setState(() => _showFullPanelReadings = true),
+        ),
+      ],
+      margin: EdgeInsets.zero,
+    );
+    if (_showFullPanelReadings) {
+      return RealtimeDataTab(
+        data: _latest,
+        header: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextButton.icon(
+              onPressed: () => setState(() => _showFullPanelReadings = false),
+              icon: const Icon(Icons.arrow_back_rounded, size: 17),
+              label: Text(zh ? '返回运行概览' : 'Back to overview'),
+            ),
+            DeviceSettingsHeading(title: zh ? '完整运行参数' : 'All parameters'),
+          ],
+        ),
+        footer: _buildProtocolEntry(),
+        selectedCategory: _panelReadingCategory,
+        onCategorySelected: (index) =>
+            setState(() => _panelReadingCategory = index),
+        readingsStatus: _latest == null
+            ? (zh ? '等待设备上报' : 'Waiting for device data')
+            : _cloudDataFresh
+                ? (zh ? '云端实时读数' : 'Live cloud readings')
+                : (zh ? '云端上次读数' : 'Last cloud readings'),
+      );
+    }
+    return ListView(
+      padding: EdgeInsets.fromLTRB(16.w, 0, 16.w, 24.h),
+      children: [
+        ModbusPanelOverview(
+          telemetry: _panelOverviewTelemetry(),
+          live: _cloudDataFresh,
+        ),
+        entry,
+      ],
+    );
+  }
+
   /// 底部 Tab 栏控制器（4 Tab：实时数据 / 能量统计 / 远程设置 / 设备健康）
   late final TabController _tabController;
 
@@ -57,6 +122,7 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
   InverterRealtime? _latest;
 
   bool _online = false;
+  bool _cached = false;
   bool _loading = true;
   String? _error;
   double? _recordedTotalPV;
@@ -66,6 +132,16 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
   bool _hasMqttData = false;
   bool _apiUnavailable = false;
   bool _isLocalMode = false;
+  bool _isModbusPanel = false;
+  String? _bluetoothDeviceModel;
+  bool _modelBindingMismatch = false;
+  bool _showFullPanelReadings = false;
+  int _panelReadingCategory = 0;
+  BleDeviceSession? _panelSession;
+
+  BleDeviceSession? _readyPanel() => getIt.isRegistered<BleDeviceManager>()
+      ? getIt<BleDeviceManager>().readyPanelFor(widget.sn)
+      : null;
 
   /// 遥测数据时间戳（用于滞后提示；null 表示未知）
   DateTime? _dataUpdatedAt;
@@ -76,16 +152,29 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
 
   /// 超过该时长未更新的遥测数据视为滞后
   static const Duration _staleThreshold = Duration(minutes: 5);
+  bool get _cloudDataFresh {
+    final time = _dataUpdatedAt;
+    return !_cached && (_online || _isLocalMode) &&
+        time != null &&
+        !time.isAfter(DateTime.now().add(const Duration(minutes: 1))) &&
+        DateTime.now().difference(time) <= _staleThreshold;
+  }
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 4, vsync: this);
-    _subscribeMqttData();
+    _tabController = TabController(
+      length: 4,
+      vsync: this,
+      initialIndex: widget.openRemoteSettings ? 2 : 0,
+    );
+    _panelSession = widget.openRemoteSettings ? null : _readyPanel();
+    if (_panelSession != null) return;
     // 初始化本地模式（异步），完成后再决定是否调用云端 API
     _initLocalMode().then((_) {
       if (!mounted) return;
       if (!_isLocalMode) {
+        _subscribeMqttData();
         _fetchDeviceDetail();
         _fetchEnergyStatistics();
       } else {
@@ -126,9 +215,11 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
       final res = await getIt<Dio>()
           .get('/devices/by-sn/${Uri.encodeComponent(widget.sn)}/statistics')
           .timeout(const Duration(seconds: 10));
-      final data = unwrapApiResponse<Map<String, dynamic>>(res.data,
-          validate: (value) => value is Map<String, dynamic>,
-          expected: 'an object',);
+      final data = unwrapApiResponse<Map<String, dynamic>>(
+        res.data,
+        validate: (value) => value is Map<String, dynamic>,
+        expected: 'an object',
+      );
       final total = deviceNumber(data['total_energy']);
       if (mounted && total != null && total >= 0) {
         setState(() => _recordedTotalPV = total);
@@ -154,9 +245,11 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
     }
     _realtimeSub?.cancel();
     _staleRefreshTimer?.cancel();
-    try {
-      getIt<RealtimeDataService>().stopPolling(widget.sn);
-    } catch (_) {}
+    if (_panelSession == null && !_isLocalMode) {
+      try {
+        getIt<RealtimeDataService>().stopPolling(widget.sn);
+      } catch (_) {}
+    }
     super.dispose();
   }
 
@@ -165,7 +258,8 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
       final dio = getIt<Dio>();
       if (kDebugMode) {
         debugPrint(
-            '[DeviceRealtimePage] Fetching device detail for ${widget.sn}',);
+          '[DeviceRealtimePage] Fetching device detail for ${widget.sn}',
+        );
       }
       // API 路径: /devices/by-sn/:sn
       final res = await dio
@@ -173,7 +267,8 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
           .timeout(const Duration(seconds: 10));
       if (kDebugMode) {
         debugPrint(
-            '[DeviceRealtimePage] API response status: ${res.statusCode}',);
+          '[DeviceRealtimePage] API response status: ${res.statusCode}',
+        );
       }
       if (res.statusCode == 200 && mounted) {
         final data = unwrapApiResponse<Map<String, dynamic>>(
@@ -181,7 +276,8 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
           validate: (value) {
             if (kDebugMode) {
               debugPrint(
-                  '[DeviceRealtimePage] Validating data type: ${value.runtimeType}, isMap: ${value is Map<String, dynamic>}',);
+                '[DeviceRealtimePage] Validating data type: ${value.runtimeType}, isMap: ${value is Map<String, dynamic>}',
+              );
             }
             return value is Map<String, dynamic>;
           },
@@ -189,11 +285,14 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
         );
         if (kDebugMode) {
           debugPrint(
-              '[DeviceRealtimePage] API data keys: ${data.keys.toList()}',);
+            '[DeviceRealtimePage] API data keys: ${data.keys.toList()}',
+          );
           debugPrint(
-              '[DeviceRealtimePage] has realtime_data: ${data.containsKey('realtime_data')}, value: ${data['realtime_data'] != null}',);
+            '[DeviceRealtimePage] has realtime_data: ${data.containsKey('realtime_data')}, value: ${data['realtime_data'] != null}',
+          );
           debugPrint(
-              '[DeviceRealtimePage] has online_status: ${data.containsKey('online_status')}, value: ${data['online_status']}',);
+            '[DeviceRealtimePage] has online_status: ${data.containsKey('online_status')}, value: ${data['online_status']}',
+          );
         }
 
         // 解析 realtime_data
@@ -201,13 +300,15 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
             data['realtime_data'] as Map<String, dynamic>? ?? {};
         if (kDebugMode) {
           debugPrint(
-              '[DeviceRealtimePage] realtimeRaw keys: ${realtimeRaw.keys.toList()}',);
+            '[DeviceRealtimePage] realtimeRaw keys: ${realtimeRaw.keys.toList()}',
+          );
         }
         final flatData = normalizeRealtimePayload(realtimeRaw);
 
         // 尝试将 realtime_data 解析为结构化遥测
         final structured = InverterRealtime.fromJson({
           ...realtimeRaw,
+          if (data['diagnostics'] is Map) 'diagnostics': data['diagnostics'],
           'device_sn': widget.sn,
           'updated_at': realtimeRaw['updated_at'] ?? data['data_time'],
         });
@@ -220,25 +321,31 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
 
         if (kDebugMode) {
           debugPrint(
-              '[DeviceRealtimePage] structured: ac=${structured.ac != null}, pv=${structured.pv != null}, batt=${structured.battery != null}, sys=${structured.sysStatus != null}, energy=${structured.energy != null}',);
+            '[DeviceRealtimePage] structured: ac=${structured.ac != null}, pv=${structured.pv != null}, batt=${structured.battery != null}, sys=${structured.sysStatus != null}, energy=${structured.energy != null}',
+          );
           if (structured.ac != null) {
             debugPrint(
-                '[DeviceRealtimePage] ac: voltage=${structured.ac!.voltage}, power=${structured.ac!.power}, current=${structured.ac!.current}',);
+              '[DeviceRealtimePage] ac: voltage=${structured.ac!.voltage}, power=${structured.ac!.power}, current=${structured.ac!.current}',
+            );
           }
           if (structured.pv != null) {
             debugPrint(
-                '[DeviceRealtimePage] pv: power=${structured.pv!.pvPower}, pv1V=${structured.pv!.pvVoltage}',);
+              '[DeviceRealtimePage] pv: power=${structured.pv!.pvPower}, pv1V=${structured.pv!.pvVoltage}',
+            );
           }
           if (structured.battery != null) {
             debugPrint(
-                '[DeviceRealtimePage] batt: soc=${structured.battery!.soc}, voltage=${structured.battery!.voltage}, power=${structured.battery!.power}',);
+              '[DeviceRealtimePage] batt: soc=${structured.battery!.soc}, voltage=${structured.battery!.voltage}, power=${structured.battery!.power}',
+            );
           }
           if (structured.energy != null) {
             debugPrint(
-                '[DeviceRealtimePage] energy: dailyPv=${structured.energy!.dailyPV}, dailyCharge=${structured.energy!.dailyCharge}, dailyLoad=${structured.energy!.dailyLoad}',);
+              '[DeviceRealtimePage] energy: dailyPv=${structured.energy!.dailyPV}, dailyCharge=${structured.energy!.dailyCharge}, dailyLoad=${structured.energy!.dailyLoad}',
+            );
           }
           debugPrint(
-              '[DeviceRealtimePage] hasSection=$hasSection, flatData keys: ${flatData.keys.toList()}',);
+            '[DeviceRealtimePage] hasSection=$hasSection, flatData keys: ${flatData.keys.toList()}',
+          );
         }
 
         setState(() {
@@ -248,18 +355,45 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
               ..clear()
               ..addAll(flatData);
             _latest = structured;
+            _cached = false;
             _dataUpdatedAt = structured.updatedAt;
           }
           if (canReplaceTelemetry(_latest?.updatedAt, structured.updatedAt)) {
             _online = deviceCloudOnline(data);
           }
-          _timezone = data['device']?['timezone'] as String? ?? _timezone;
+          final device = data['device'];
+          if (device is Map) {
+            const models = {'PWR2KH12H1', '2KU', '3KU', '6KU', '12KU'};
+            String canonicalModel(String value) {
+              final code=value.trim().toUpperCase();
+              return code=='PWR2KH12H1' ? '2KU' : code;
+            }
+            final firmware = device['firmware_esp'];
+            final reported = device['reported_model'];
+            final assigned = device['model'];
+            _bluetoothDeviceModel = reported is String &&
+                    CsergyAssets.inverterThumbnailForModel(reported) != null
+                ? reported
+                : assigned is String
+                    ? assigned
+                    : null;
+            _modelBindingMismatch = reported is String &&
+                reported.isNotEmpty &&
+                assigned is String &&
+                assigned.isNotEmpty &&
+                canonicalModel(reported) != canonicalModel(assigned);
+            _isModbusPanel = models.contains(device['reported_model']) ||
+                models.contains(device['model']) ||
+                (firmware is String && firmware.contains('-modbus-full'));
+            _timezone = device['timezone'] as String? ?? _timezone;
+          }
           _loading = false;
           _error = null;
           _apiUnavailable = false;
           if (kDebugMode) {
             debugPrint(
-                '[DeviceRealtimePage] setState complete: _loading=$_loading, _error=$_error, _online=$_online',);
+              '[DeviceRealtimePage] setState complete: _loading=$_loading, _error=$_error, _online=$_online',
+            );
           }
         });
       }
@@ -289,6 +423,7 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
       if (cached != null && mounted) {
         setState(() {
           _latest = cached;
+          _cached = true;
           final newMqttData = _inverterToFlatMap(cached);
           _realtimeData
             ..clear()
@@ -315,6 +450,7 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
             canReplaceTelemetry(_latest?.updatedAt, rt.updatedAt)) {
           setState(() {
             _latest = rt;
+            _cached = false;
             final newMqttData = _inverterToFlatMap(rt);
             _realtimeData
               ..clear()
@@ -428,16 +564,60 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
     return map;
   }
 
+  Map<String, dynamic> _panelOverviewTelemetry() {
+    Object? value(String key) => _realtimeData[key];
+    return {
+      'pv': {
+        'pv_voltage': value('pv1_voltage'),
+        'pv_current': value('pv1_current'),
+        'pv2_voltage': value('pv2_voltage'),
+        'pv2_current': value('pv2_current'),
+        'pv_power': value('pv_total_power'),
+      },
+      'battery': {
+        'soc': value('battery_soc'),
+        'voltage': value('battery_voltage'),
+        'current': value('battery_current'),
+        'power': value('battery_power'),
+        'charge_state': _latest?.battery?.chargeState,
+      },
+      'ac': {
+        'voltage': value('ac_output_voltage'),
+        'current': value('output_current'),
+        'power': value('output_power'),
+        'frequency': value('ac_output_frequency'),
+        'load_percent': value('load_percent'),
+        'grid_voltage': value('grid_voltage'),
+        'input_power': value('ac_input_power'),
+      },
+      'energy': {
+        'daily_pv': value('daily_pv_energy'),
+        'total_pv': value('total_pv_energy'),
+      },
+      'sys_status': {
+        'state': value('work_state'),
+        'fault_code': value('fault_code'),
+        'temp_inv': value('inverter_temperature'),
+      },
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
+    final panel = _panelSession;
+    if (panel != null) return ModbusPanelPage(session: panel);
+    final readyPanel = _readyPanel();
     final l10n = AppLocalizations.of(context)!;
     return BlocListener<DeviceBloc, DeviceState>(
       listener: (context, state) {
         if (state is DeviceLocalDisconnected) {
           // 逆变器无响应，已自动断开设备热点并切回家用 WiFi
           final l10n = AppLocalizations.of(context)!;
-          AppToast.show(context, l10n.inverterNoResponse,
-              type: ToastType.error,);
+          AppToast.show(
+            context,
+            l10n.inverterNoResponse,
+            type: ToastType.error,
+          );
           context.pop();
         }
         // 本地直连模式：接收 DeviceBloc 的本地实时数据
@@ -449,6 +629,7 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
           final rt = state.realtimeData!;
           setState(() {
             _latest = rt;
+            _cached = false;
             final newMqttData = _inverterToFlatMap(rt);
             _realtimeData
               ..clear()
@@ -467,7 +648,7 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
         }
       },
       child: Scaffold(
-        backgroundColor: AppColor.surfaceHover(context),
+        backgroundColor: AppColor.background(context),
         appBar: AppBar(
           title: Text(
             l10n.deviceDetail,
@@ -479,19 +660,33 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
           backgroundColor: AppColor.surfaceContainer(context),
           foregroundColor: AppColor.textPrimary(context),
           actions: [
+            if (readyPanel != null || _isModbusPanel)
+              IconButton(
+                icon: Icon(
+                  readyPanel != null
+                      ? Icons.bluetooth_connected
+                      : Icons.bluetooth,
+                ),
+                tooltip: Localizations.localeOf(context).languageCode == 'zh'
+                    ? '蓝牙设置'
+                    : 'Bluetooth settings',
+                onPressed: () => _openPanelBluetooth(readyPanel),
+              ),
             if (!_isLocalMode)
               IconButton(
                 icon: const Icon(Icons.history_rounded),
                 tooltip: AppLocalizations.of(context)!.str('telemetry_history'),
                 onPressed: () => context.push(
-                    '/device/${widget.sn}/history?tz=${Uri.encodeComponent(_timezone)}',),
+                  '/device/${widget.sn}/history?tz=${Uri.encodeComponent(_timezone)}',
+                ),
               ),
             if (!_isLocalMode)
               IconButton(
                 icon: const Icon(Icons.battery_charging_full_rounded),
                 tooltip: AppLocalizations.of(context)!.str('storage_title'),
                 onPressed: () => context.push(
-                    '/device/${Uri.encodeComponent(widget.sn)}/storage?tz=${Uri.encodeComponent(_timezone)}',),
+                  '/device/${Uri.encodeComponent(widget.sn)}/storage?tz=${Uri.encodeComponent(_timezone)}',
+                ),
               ),
             // 云端调试入口（区别于局域网直连的本地模式）
             IconButton(
@@ -539,19 +734,79 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
   }
 
   /// 内容区：横幅区（顶部）+ TabBarView（4 Tab）+ 底部品牌 Tab 栏
+  Future<void> _openPanelBluetooth(BleDeviceSession? session) async {
+    if (session != null) {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) =>
+              ModbusPanelPage(session: session, startInSettings: true),
+        ),
+      );
+      if (mounted) setState(() {});
+      return;
+    }
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final proceed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(zh ? '蓝牙设置' : 'Bluetooth settings'),
+        content: Text(
+          zh
+              ? '请在面板打开「手机连接」，然后选择序列号 ${widget.sn}。'
+              : 'Open Phone connection on the panel, then select ${widget.sn}.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: Text(zh ? '取消' : 'Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: Text(zh ? '查找设备' : 'Find device'),
+          ),
+        ],
+      ),
+    );
+    if (mounted && proceed == true) {
+      await context.pushNamed(
+        'offlineModeSettings',
+        queryParameters: {
+          'sn': widget.sn,
+          if (_bluetoothDeviceModel case final String model) 'model': model,
+        },
+      );
+      if (mounted) setState(() {});
+    }
+  }
+
   Widget _buildContent() {
     return Column(
       children: [
         if (!_isLocalMode)
           Align(
             alignment: Alignment.centerRight,
-            child: TextButton.icon(
-              key: const ValueKey('device-detail-history'),
-              icon: const Icon(Icons.history_rounded),
-              label:
-                  Text(AppLocalizations.of(context)!.str('telemetry_history')),
-              onPressed: () => context.push(
-                  '/device/${Uri.encodeComponent(widget.sn)}/history?tz=${Uri.encodeComponent(_timezone)}',),
+            child: Wrap(
+              alignment: WrapAlignment.end,
+              children: [
+                TextButton.icon(
+                  icon: const Icon(Icons.event_repeat_outlined),
+                  label: Text(AppLocalizations.of(context)!.str('control_tab_energy_plan')),
+                  onPressed: () => context.pushNamed(
+                    'deviceControl',
+                    pathParameters: {'sn': widget.sn},
+                    queryParameters: {'tab': 'energy'},
+                  ),
+                ),
+                if (!_isModbusPanel)
+                  TextButton.icon(
+                    key: const ValueKey('device-detail-history'),
+                    icon: const Icon(Icons.history_rounded),
+                    label: Text(AppLocalizations.of(context)!.str('telemetry_history')),
+                    onPressed: () => context.push(
+                      '/device/${Uri.encodeComponent(widget.sn)}/history?tz=${Uri.encodeComponent(_timezone)}',
+                    ),
+                  ),
+              ],
             ),
           ),
         // ── 横幅区（位于 TabBarView 上方）──
@@ -570,12 +825,15 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
           child: TabBarView(
             controller: _tabController,
             children: [
-              RealtimeDataTab(
-                data: _latest,
-                footer: _buildProtocolEntry(),
-              ),
+              _buildRealtimeTab(),
               EnergyStatsTab(data: _latest, recordedTotalPV: _recordedTotalPV),
-              RemoteSettingsTab(sn: widget.sn),
+              RemoteSettingsTab(
+                sn: widget.sn,
+                modelBindingMismatch: _isModbusPanel && _modelBindingMismatch,
+                cloudOnline: _isModbusPanel || widget.openRemoteSettings
+                    ? _online
+                    : null,
+              ),
               DeviceHealthTab(
                 data: _latest,
                 flat: _realtimeData,
@@ -584,14 +842,13 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
             ],
           ),
         ),
-        // ── 底部 Tab 栏（品牌浮起容器）──
+        // 设备详情页签。
         _buildBottomTabBar(),
       ],
     );
   }
 
-  /// 底部 Tab 栏：品牌浮起圆角容器，图标 + 文字组合；
-  /// 选中项品牌色渐变药丸高亮，未选中灰色；SafeArea 适配底部安全区
+  /// 设备页签用浅色背景突出当前选择。
   Widget _buildBottomTabBar() {
     final l10n = AppLocalizations.of(context)!;
     final tabs = [
@@ -601,99 +858,13 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
       (Icons.health_and_safety_outlined, l10n.str('health_title')),
     ];
 
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return SafeArea(
-      top: false,
-      child: Container(
-        margin: EdgeInsets.fromLTRB(12.w, 0, 12.w, 8.h),
-        padding: EdgeInsets.all(5.w),
-        decoration: BoxDecoration(
-          color: AppColor.surfaceContainer(context),
-          borderRadius: BorderRadius.circular(22.r),
-          border: Border.all(color: AppColor.border(context)),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: isDark ? 0.3 : 0.08),
-              blurRadius: 18,
-              offset: Offset(0, 4.h),
-            ),
-          ],
-        ),
-        child: AnimatedBuilder(
-          animation: _tabController,
-          builder: (context, _) {
-            final current =
-                _tabController.animation?.value.round() ?? _tabController.index;
-            return Row(
-              children: [
-                for (var i = 0; i < tabs.length; i++)
-                  Expanded(
-                    child: _buildBottomTabItem(
-                      i,
-                      current,
-                      tabs[i].$1,
-                      tabs[i].$2,
-                    ),
-                  ),
-              ],
-            );
-          },
-        ),
-      ),
-    );
-  }
-
-  /// 单个底部 Tab 项：选中品牌蓝渐变药丸（图标+文字白色），未选中灰
-  Widget _buildBottomTabItem(
-    int index,
-    int current,
-    IconData icon,
-    String label,
-  ) {
-    final selected = index == current;
-    return InkWell(
-      onTap: () => _tabController.animateTo(index),
-      borderRadius: BorderRadius.circular(16.r),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
-        curve: Curves.easeOut,
-        padding: EdgeInsets.symmetric(vertical: 8.h),
-        decoration: BoxDecoration(
-          gradient: selected
-              ? LinearGradient(
-                  colors: [
-                    AppColors.primary,
-                    AppColors.primary.withValues(alpha: 0.75),
-                  ],
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                )
-              : null,
-          borderRadius: BorderRadius.circular(16.r),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              icon,
-              size: 17.sp,
-              color: selected ? Colors.white : AppColor.textSecondary(context),
-            ),
-            SizedBox(width: 5.w),
-            Expanded(
-                child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 11.sp,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                color:
-                    selected ? Colors.white : AppColor.textSecondary(context),
-              ),
-            ),),
-          ],
-        ),
+    return AnimatedBuilder(
+      animation: _tabController,
+      builder: (context, _) => DeviceSectionNavigation(
+        tabs: tabs,
+        selectedIndex:
+            _tabController.animation?.value.round() ?? _tabController.index,
+        onSelected: _tabController.animateTo,
       ),
     );
   }
@@ -701,37 +872,36 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
   /// 数据滞后提示：遥测时间戳超过阈值时展示，
   /// 避免设备离线时用户把陈旧功率/SOC 等数值当实时值
   Widget _buildStaleDataBanner() {
-    final updatedAt = _dataUpdatedAt;
-    if (updatedAt == null) return const SizedBox.shrink();
-    final stale =
-        DateTime.now().difference(updatedAt.toLocal()) > _staleThreshold;
-    if (!stale) return const SizedBox.shrink();
-
-    final l10n = AppLocalizations.of(context)!;
-    final timeStr = DateFormat('HH:mm:ss').format(updatedAt.toLocal());
-    return Container(
-      margin: EdgeInsets.only(bottom: 12.h),
-      padding: EdgeInsets.all(12.w),
-      decoration: BoxDecoration(
-        color: AppColors.warning.withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(10.r),
-        border: Border.all(color: AppColors.warning.withValues(alpha: 0.3)),
-      ),
-      child: Row(
-        children: [
-          Icon(
-            Icons.hourglass_bottom_rounded,
-            size: 18.sp,
-            color: AppColors.warning,
-          ),
-          SizedBox(width: 8.w),
-          Expanded(
-            child: Text(
-              l10n.str('realtime_data_stale', {'time': timeStr}),
-              style: TextStyle(fontSize: 12.sp, color: AppColors.warning),
-            ),
-          ),
-        ],
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final diagnostics = _latest?.telemetryFields['diagnostics'];
+    final state = diagnostics is Map ? diagnostics['state'] : null;
+    final fault = switch (state) {
+      'inverter_fault' => zh ? '逆变器通信异常' : 'Inverter communication error',
+      'bms_fault' => zh ? 'BMS 通信异常' : 'BMS communication error',
+      _ => null,
+    };
+    final cached = _cached || !_cloudDataFresh || state == 'stale' || state == 'offline';
+    final source = _isLocalMode
+        ? (zh ? '本地 Wi-Fi 直连' : 'Local Wi-Fi')
+        : cached
+            ? (zh ? '离线缓存' : 'Cached data')
+            : (zh ? '云端实时连接' : 'Live cloud connection');
+    final dataStatus = fault ?? (_dataUpdatedAt == null
+        ? (zh ? '等待有效采样时间' : 'Waiting for a dated sample')
+        : cached
+            ? (zh ? '上次采样，数据可能已过期' : 'Last sample, readings may be stale')
+            : (zh ? '实时数据' : 'Live data'));
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: DeviceConnectionCard(
+        icon: fault != null ? Icons.error_outline :
+            cached ? Icons.history : _isLocalMode ? Icons.wifi : Icons.cloud_outlined,
+        connection: source,
+        connected: !cached && fault == null,
+        dataStatus: dataStatus,
+        sampleTime: _dataUpdatedAt,
+        statusColor: fault != null ? AppColors.error :
+            cached ? AppColors.warning : AppColors.success,
       ),
     );
   }
@@ -803,7 +973,9 @@ class _DeviceRealtimePageState extends State<DeviceRealtimePage>
                   Text(
                     AppLocalizations.of(context)!.protocolTelemetryDesc,
                     style: TextStyle(
-                        fontSize: 12.sp, color: AppColor.textHint(context),),
+                      fontSize: 12.sp,
+                      color: AppColor.textHint(context),
+                    ),
                   ),
                 ],
               ),

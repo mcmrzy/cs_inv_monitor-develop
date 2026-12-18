@@ -87,6 +87,11 @@ func (r *OTARepository) ValidateFirmwareForDevice(ctx context.Context, sn string
 	return f, d, nil
 }
 
+func stableRollbackFirmware(f *model.Firmware) bool {
+	return f != nil && f.ReleaseStatus == model.FirmwareReleasePublished && f.Status == 1 &&
+		f.RolloutType == "all" && f.RolloutPercent == 100
+}
+
 func (r *OTARepository) ValidateFirmwareRollback(ctx context.Context, id int64, rollback *int64) error {
 	f, err := r.GetFirmware(ctx, id)
 	if err != nil {
@@ -99,19 +104,18 @@ func (r *OTARepository) ValidateFirmwareRollback(ctx context.Context, id int64, 
 	if err != nil {
 		return err
 	}
-	if previous.ReleaseStatus != model.FirmwareReleasePublished || previous.Status != 1 || previous.Model != f.Model || previous.TargetChip != f.TargetChip || previous.ID == f.ID {
+	if !stableRollbackFirmware(previous) || previous.Model != f.Model || previous.TargetChip != f.TargetChip || previous.ID == f.ID || !validPanelRelease(previous) {
 		return model.ErrHardwareIncompatible
 	}
 	return nil
 }
 
-func validateFirmwareRollbackTx(ctx context.Context, tx pgx.Tx, id int64, rollback *int64) error {
-	var f model.Firmware
+func validateFirmwareRollbackTx(ctx context.Context, tx pgx.Tx, id int64, rollback *int64, f *model.Firmware) error {
 	var lockedID int64
 	if err := tx.QueryRow(ctx, `SELECT id FROM firmware_versions WHERE id=$1 FOR UPDATE`, id).Scan(&lockedID); err != nil {
 		return err
 	}
-	if err := scanFirmware(tx.QueryRow(ctx, `SELECT `+firmwareSelectCols("f")+` FROM firmware_versions f WHERE f.id=$1`, id), &f); err != nil {
+	if err := scanFirmware(tx.QueryRow(ctx, `SELECT `+firmwareSelectCols("f")+` FROM firmware_versions f WHERE f.id=$1`, id), f); err != nil {
 		return err
 	}
 	if rollback == nil {
@@ -124,7 +128,7 @@ func validateFirmwareRollbackTx(ctx context.Context, tx pgx.Tx, id int64, rollba
 	if err := scanFirmware(tx.QueryRow(ctx, `SELECT `+firmwareSelectCols("f")+` FROM firmware_versions f WHERE f.id=$1 FOR SHARE`, *rollback), &previous); err != nil {
 		return err
 	}
-	if previous.ReleaseStatus != model.FirmwareReleasePublished || previous.Status != 1 || previous.Model != f.Model || previous.TargetChip != f.TargetChip {
+	if !stableRollbackFirmware(&previous) || previous.Model != f.Model || previous.TargetChip != f.TargetChip || !validPanelRelease(&previous) {
 		return model.ErrHardwareIncompatible
 	}
 	return nil

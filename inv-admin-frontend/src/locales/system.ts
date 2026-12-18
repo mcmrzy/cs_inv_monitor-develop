@@ -1,5 +1,8 @@
 export default {
   zh: {
+    'system.noSample': '暂无有效样本',
+    'system.verifiedRate': '已确认生效率',
+    'system.sampleCount': '近 24 小时命令数',
     'system.runtime.tab': '运行异常',
     'system.runtime.scope': '业务 API 运行异常（仅系统管理员可见）',
     'system.runtime.retention': '从本功能上线后开始采集，最多保留最近 24 小时的 1000 条错误。计数仅代表保留样本，不包含网关、设备服务或数据库全量日志。',
@@ -200,6 +203,9 @@ export default {
     'system.emailTpl.test_email': '测试邮件',
   },
   en: {
+    'system.noSample': 'No valid sample',
+    'system.verifiedRate': 'Verified application rate',
+    'system.sampleCount': 'Commands in 24 hours',
     'system.runtime.tab': 'Runtime Errors',
     'system.runtime.scope': 'Business API runtime errors (system administrators only)',
     'system.runtime.retention': 'Collection starts after release. Retains up to 1,000 errors from the last 24 hours. Counts describe retained samples only; gateway, device service and full database logs are not included.',

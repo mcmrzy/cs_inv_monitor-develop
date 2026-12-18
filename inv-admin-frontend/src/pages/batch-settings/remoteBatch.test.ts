@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { deviceApi } from '@/services/deviceApi'
 import { AxiosHeaders } from 'axios'
-import { commonBatchFields, executeDeviceSettings, type BatchTarget } from './remoteBatch'
+import { commonBatchFields, executeDeviceSettings, retryableSettings, type BatchTarget } from './remoteBatch'
 
 vi.mock('@/services/deviceApi', () => ({ deviceApi: {
   sendCommand: vi.fn(), getCommands: vi.fn(), getControlState: vi.fn(),
@@ -20,6 +20,22 @@ const response = (data: unknown) => ({ data: { data }, status: 200, statusText: 
 afterEach(() => vi.resetAllMocks())
 
 describe('batch remote configuration', () => {
+  it('recovers an uncertain delivery without accepting another device or resending', async () => {
+    vi.mocked(deviceApi.sendCommand).mockRejectedValueOnce({ response: { status: 503, data: {
+      reject_code: 'DELIVERY_UNKNOWN', task_id: 'original',
+    } } })
+    vi.mocked(deviceApi.getCommands).mockResolvedValueOnce(response({ items: [
+      { device_sn: 'SN2', task_id: 'original', status: 'success', data: { stage: 'applied' } },
+      { device_sn: 'SN1', task_id: 'original', status: 'submitted' },
+    ] }))
+    vi.mocked(deviceApi.getControlState).mockResolvedValue(response({ reported: {} }))
+    const result = await executeDeviceSettings('SN1', { a: 1, b: 2 }, new AbortController().signal)
+    expect(deviceApi.sendCommand).toHaveBeenCalledTimes(1)
+    expect(deviceApi.getCommands).toHaveBeenCalledWith('SN1', { task_id: 'original', page_size: 1 })
+    expect(result.tasks).toMatchObject([{ taskId: 'original', state: 'submitted' }, { state: 'not_sent' }])
+    expect(retryableSettings(result)).toBe(false)
+  })
+
   it('offers only fields enabled, visible and authorized for every selected device', () => {
     const allowed = (code: string) => code === 'devices:control'
     expect(commonBatchFields([target, { ...target }], allowed)).toEqual([field])
@@ -32,6 +48,15 @@ describe('batch remote configuration', () => {
     ]) {
       expect(commonBatchFields([target, changed], allowed)).toEqual([])
     }
+  })
+
+  it('only reopens a preview for an explicitly rejected batch with no previously dispatched tasks', async () => {
+    vi.mocked(deviceApi.sendCommand).mockRejectedValueOnce({ response: { status: 403 } })
+    const rejected = await executeDeviceSettings('SN1', { a: 1, b: 2 }, new AbortController().signal)
+    expect(retryableSettings(rejected)).toBe(true)
+    expect(retryableSettings({ ...rejected, tasks: [{ key: 'x', state: 'applied', taskId: '5' }, ...rejected.tasks] })).toBe(false)
+    vi.mocked(deviceApi.sendCommand).mockRejectedValueOnce({ response: { status: 408 } })
+    expect(retryableSettings(await executeDeviceSettings('SN1', { a: 1 }, new AbortController().signal))).toBe(false)
   })
 
   it('tracks each task ID and stops the remaining writes when readback is unconfirmed', async () => {

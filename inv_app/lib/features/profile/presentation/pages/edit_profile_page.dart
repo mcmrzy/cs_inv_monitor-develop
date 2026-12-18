@@ -76,7 +76,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
     }
 
     // 从 apiBaseUrl 提取服务器基础URL（去掉 /api/v1）
-    const baseUrl = AppConfig.apiBaseUrl;
+    final baseUrl = AppConfig.apiBaseUrl;
     final serverBase = baseUrl.replaceAll(RegExp(r'/api/v1$'), '');
 
     // 确保路径以 / 开头

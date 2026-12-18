@@ -30,10 +30,37 @@ void main() {
     when(() => mockNetworkStatusService.statusStream)
         .thenAnswer((_) => networkController.stream);
 
+    when(() => mockStorageService.getIsOfflineMode())
+        .thenAnswer((_) async => false);
+    when(() => mockStorageService.saveIsOfflineMode(any()))
+        .thenAnswer((_) async {});
     connectionModeService = ConnectionModeService(
       mockStorageService,
       networkStatusService: mockNetworkStatusService,
     );
+  });
+
+  test(
+      'offline toggle switches real mode and network recovery cannot override it',
+      () async {
+    await connectionModeService.init();
+    await connectionModeService.setOfflineMode(true);
+    expect(connectionModeService.isLocal, isTrue);
+    networkController.add(true);
+    await Future<void>.delayed(Duration.zero);
+    expect(connectionModeService.isLocal, isTrue);
+    verify(() => mockStorageService.saveIsOfflineMode(true)).called(1);
+    await connectionModeService.setOfflineMode(false);
+    expect(connectionModeService.isRemote, isTrue);
+  });
+
+  test('persisted offline selection survives app restart', () async {
+    when(() => mockStorageService.getIsOfflineMode())
+        .thenAnswer((_) async => true);
+    await connectionModeService.init();
+    networkController.add(true);
+    await Future<void>.delayed(Duration.zero);
+    expect(connectionModeService.isLocal, isTrue);
   });
 
   tearDown(() {
@@ -198,8 +225,7 @@ void main() {
   // enterGuestLocalMode / exitGuestLocalMode (Q4)
   // ---------------------------------------------------------------------------
   group('guest local mode', () {
-    test('enterGuestLocalMode sets guest flag and switches to local',
-        () async {
+    test('enterGuestLocalMode sets guest flag and switches to local', () async {
       await connectionModeService.enterGuestLocalMode();
 
       expect(connectionModeService.isGuestLocalMode, true);

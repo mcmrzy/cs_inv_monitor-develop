@@ -42,6 +42,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
   final StorageService storageService;
   final JPushService jpushService;
   final OrganizationContextSessionService? organizationContextSessionService;
+  final Future<void> Function()? prepareCloudLogin;
 
   /// 用户资料本地缓存 key（冷启动时先用缓存展示，后台刷新覆盖）
   static const String _cachedUserKey = 'cached_user_profile';
@@ -72,6 +73,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     required this.storageService,
     required this.jpushService,
     this.organizationContextSessionService,
+    this.prepareCloudLogin,
   }) : super(AuthInitial()) {
     on<AuthCheckRequested>(_onAuthCheckRequested);
     on<AuthLoginRequested>(_onLoginRequested);
@@ -223,7 +225,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     AuthLoginRequested event,
     Emitter<AuthState> emit,
   ) async {
-    emit(AuthLoading());
+    if (!await _startCloudLogin(emit)) return;
 
     final result = await loginUseCase(
       account: event.account,
@@ -277,6 +279,17 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
         jpushService.bindUser(response.user.id);
       },
     );
+  }
+
+  Future<bool> _startCloudLogin(Emitter<AuthState> emit) async {
+    emit(AuthLoading());
+    try {
+      await prepareCloudLogin?.call();
+      return true;
+    } catch (_) {
+      emit(const AuthError(message: 'Could not switch to cloud mode'));
+      return false;
+    }
   }
 
   Future<void> _onRegisterRequested(
@@ -722,7 +735,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     AuthEmailLoginRequested event,
     Emitter<AuthState> emit,
   ) async {
-    emit(AuthLoading());
+    if (!await _startCloudLogin(emit)) return;
 
     final result = await emailLoginUseCase(
       email: event.email,
@@ -777,7 +790,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     AuthPhoneCodeLoginRequested event,
     Emitter<AuthState> emit,
   ) async {
-    emit(AuthLoading());
+    if (!await _startCloudLogin(emit)) return;
 
     final result = await phoneCodeLoginUseCase(
       phone: event.phone,
@@ -822,7 +835,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     AuthEmailCodeLoginRequested event,
     Emitter<AuthState> emit,
   ) async {
-    emit(AuthLoading());
+    if (!await _startCloudLogin(emit)) return;
 
     final result = await emailCodeLoginUseCase(
       email: event.email,
@@ -1127,7 +1140,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     AuthJVerifyLoginWithTokenRequested event,
     Emitter<AuthState> emit,
   ) async {
-    emit(AuthLoading());
+    if (!await _startCloudLogin(emit)) return;
 
     // 直接调用后端验证
     final response = await jverifyLoginUseCase(loginToken: event.loginToken);

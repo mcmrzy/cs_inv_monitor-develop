@@ -551,9 +551,8 @@ class _DeviceSelectSheetState extends State<_DeviceSelectSheet>
                   width: 40.w,
                   height: 40.w,
                   decoration: BoxDecoration(
-                    color:
-                        (selected ? AppColors.primary : color)
-                            .withValues(alpha: 0.1),
+                    color: (selected ? AppColors.primary : color)
+                        .withValues(alpha: 0.1),
                     borderRadius: BorderRadius.circular(12.r),
                   ),
                   child: Icon(

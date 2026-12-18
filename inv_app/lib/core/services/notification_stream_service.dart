@@ -39,14 +39,14 @@ class NotificationStreamService {
     _httpClient = null;
 
     try {
-      const url = '${AppConfig.apiBaseUrl}/notifications/stream';
+      final url = '${AppConfig.apiBaseUrl}/notifications/stream';
 
       debugPrint('[NotificationStream] Connecting to SSE: $url');
 
       _httpClient = http.Client();
 
       // 创建 HTTP 请求，设置 Accept header 为 text/event-stream
-      final request = http.Request('GET', Uri.parse(url));
+      final request = http.Request('GET', Uri.parse(url))..followRedirects = false;
       request.headers['Authorization'] = 'Bearer $token';
       request.headers['Accept'] = 'text/event-stream';
       request.headers['Cache-Control'] = 'no-cache';
@@ -185,6 +185,13 @@ class NotificationStreamService {
   }
 
   /// 停止 SSE 连接
+  void reconnectAfterEndpointChange() {
+    if (_isStopped || (_httpClient == null && _reconnectTimer == null)) return;
+    _isConnected = false;
+    _httpClient?.close();
+    _scheduleReconnect();
+  }
+
   void stop() {
     _isStopped = true;
     _isConnected = false;

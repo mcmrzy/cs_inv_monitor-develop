@@ -1124,11 +1124,11 @@ class AppLocalizations {
       _localizedStrings['setting_force_discharge_confirm'] ??
       'Enable force discharge?';
   String get settingRestartConfirm =>
-      _localizedStrings['setting_restart_confirm'] ?? 'Execute fault reset?';
+      _localizedStrings['setting_restart_confirm'] ?? 'Restart this device?';
   String get settingAdvancedHint =>
       _localizedStrings['setting_advanced_hint'] ?? 'Modify with caution.';
   String get settingRestartBtn =>
-      _localizedStrings['setting_restart_btn'] ?? 'Execute Reset';
+      _localizedStrings['setting_restart_btn'] ?? 'Restart device';
 
   // 错误消息 getter
   String get errUnknownError =>
@@ -1448,6 +1448,8 @@ class AppLocalizations {
       'Connection timeout': 'err_connection_timeout',
       'Request cancelled': 'err_request_cancelled',
       'No internet connection': 'err_no_internet',
+      'Offline mode is active': 'err_offline_mode_active',
+      'Could not switch to cloud mode': 'err_cloud_mode_switch',
       'Unauthorized': 'err_unauthorized',
       'Forbidden': 'err_forbidden',
       'Device assignment changed': 'err_device_assignment_changed',

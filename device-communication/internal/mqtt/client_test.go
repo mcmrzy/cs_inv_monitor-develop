@@ -66,6 +66,23 @@ func TestIsDeviceStatusTopic(t *testing.T) {
 	}
 }
 
+func TestIsServerCommandTopic(t *testing.T) {
+	for _, topic := range []string{
+		"cs_inv/SN/cmd", "cs_inv/SN/ota/cmd",
+		"$share/group/cs_inv/SN/cmd", "$share/group/cs_inv/SN/ota/cmd",
+	} {
+		assert.True(t, isServerCommandTopic(topic), topic)
+	}
+	for _, topic := range []string{
+		"cs_inv/SN/status", "cs_inv/SN/data/ac", "cs_inv/SN/cmd/response",
+		"cs_inv/SN/ota/status", "cs_inv/SN/ota/cmd_ack",
+		"$share/group/cs_inv/SN/ota/status", "other/SN/cmd",
+		"cs_inv//cmd", "cs_inv/SN/ota/cmd/extra", "$share", "",
+	} {
+		assert.False(t, isServerCommandTopic(topic), topic)
+	}
+}
+
 func TestIsOtaStatusTopic(t *testing.T) {
 	tests := []struct {
 		name  string

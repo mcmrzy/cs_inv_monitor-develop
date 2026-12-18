@@ -223,7 +223,7 @@ const FieldControlWidget: React.FC<FieldCardProps> = ({ cfg, paramKey }) => {
       <Select
         options={options}
         value={current !== undefined && options.some((option) => option.value === current) ? current : undefined}
-        placeholder={t('remote.paramRequired')}
+        placeholder={t('remote.valueNotReported')}
         disabled={!editable || sending}
         onChange={(value) => cfg.sendValue(meta, value)}
         style={{ minWidth: 144 }}
@@ -320,6 +320,9 @@ export const FieldRow: React.FC<FieldCardProps & { reportedOnly?: boolean }> = (
   const sync = cfg.isSynced(paramKey)
   const readOnly = !cfg.canEdit(paramKey)
   const catalogAccess = cfg.schemaMap.get(paramKey)?.catalog_access
+  const fixed = cfg.fixed(paramKey)
+  const reason = cfg.disabledReason(paramKey)
+  const unavailable = fixed || reportedOnly || (readOnly && Boolean(reason))
 
   // 取 desc 说明（remote3.desc.{paramKey}），有的才显示问号
   const descKey = `remote3.desc.${paramKey}`
@@ -353,8 +356,10 @@ export const FieldRow: React.FC<FieldCardProps & { reportedOnly?: boolean }> = (
             </Tooltip>
           )}
           {!reportedOnly && syncTag}
-          {reportedOnly && <Text type="secondary">{t(catalogAccess ? `remote3.catalog.${catalogAccess}` : 'remote3.reportedOnly')}</Text>}
-          {!reportedOnly && readOnly && (
+          {fixed && <Text type="secondary">{t('remote.fixedLead')}</Text>}
+          {!fixed && !reportedOnly && readOnly && reason && <Text type="secondary">{t('dev.disabled.' + reason)}</Text>}
+          {!fixed && reportedOnly && <Text type="secondary">{t(catalogAccess ? `remote3.catalog.${catalogAccess}` : 'remote3.reportedOnly')}</Text>}
+          {!unavailable && readOnly && (
             <Tooltip title={t('remote3.readOnly')}>
               <LockOutlined style={{ fontSize: 12, color: '#9ca3af' }} />
             </Tooltip>
@@ -362,7 +367,7 @@ export const FieldRow: React.FC<FieldCardProps & { reportedOnly?: boolean }> = (
         </Space>
       </div>
       <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-        {reportedOnly ? (
+        {unavailable ? (
           catalogAccess === 'panel_action' ? null : <ValueSummary cfg={cfg} paramKey={paramKey} />
         ) : <FieldControlWidget cfg={cfg} paramKey={paramKey} />}
       </div>

@@ -115,7 +115,7 @@ export const otaApi = {
   deleteAppVersion: (id: number) => api.delete(`/ota/app/versions/${id}`),
   updateAppVersionRollout: (id: number, percentage: number) => api.put(`/ota/app/versions/${id}/rollout`, { percentage }),
   rollbackAppVersion: (id: number) => api.post(`/ota/app/versions/${id}/rollback`),
-  restoreAppVersion: (id: number, percentage?: number) => api.post(`/ota/app/versions/${id}/restore`, { percentage: percentage || 100 }),
+  restoreAppVersion: (id: number, percentage?: number) => api.post(`/ota/app/versions/${id}/restore`, { percentage: percentage ?? 0 }),
 
   // ── 升级任务管理 ──
   listTasks: (params?: any) => api.get('/ota/tasks', { params, expectedDataShape: 'page' }),

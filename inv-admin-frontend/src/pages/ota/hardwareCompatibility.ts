@@ -11,6 +11,7 @@ export function hardwareCompatibilityLabel(reason: string | undefined, t: Transl
     module_identity_missing: 'hw.reasonModuleMissing',
     module_absent: 'hw.reasonModuleAbsent',
     firmware_scope_missing: 'hw.reasonScopeMissing',
+    cvte_panel_update_required: 'hw.cvtePanel',
     firmware_incompatible: 'hw.reasonIncompatible',
     device_protection_required: 'hw.reasonProtectionRequired',
     firmware_not_published: 'hw.reasonNotPublished',

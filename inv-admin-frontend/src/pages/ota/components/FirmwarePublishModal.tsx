@@ -1,13 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Alert, Descriptions, Form, Input, Modal, Select, Slider, Tag } from 'antd'
+import { Alert, Button, Descriptions, Form, Input, Modal, Select, Slider, Tag } from 'antd'
 import useTranslation from '@/hooks/useTranslation'
 import useTimezoneStore from '@/stores/timezoneStore'
 import { formatInTimezone } from '@/utils/timezone'
 import type { Firmware, FirmwarePublishRequest } from '@/types'
-import { firmwareModuleLabel } from '../firmwarePresentation'
+import { firmwareModelLabel, firmwareModuleLabel, unifiedPanelScope } from '../firmwarePresentation'
 
 const ROLLOUT_MARKS: Record<number, string> = {
-  1: '1%',
+  0: '0%',
+  10: '10%',
   25: '25%',
   50: '50%',
   75: '75%',
@@ -35,7 +36,7 @@ const FirmwarePublishModal: React.FC<FirmwarePublishModalProps> = ({
 }) => {
   const { t } = useTranslation()
   const { timezone } = useTimezoneStore()
-  const [scope, setScope] = useState<'all' | 'device'>('all')
+  const [scope, setScope] = useState<'all' | 'device'>('device')
   const [targets, setTargets] = useState('')
   const [rolloutPercent, setRolloutPercent] = useState(100)
   const [rollbackTo, setRollbackTo] = useState<number | null>(null)
@@ -43,9 +44,9 @@ const FirmwarePublishModal: React.FC<FirmwarePublishModalProps> = ({
 
   useEffect(() => {
     if (!open) return
-    setScope((firmware?.rollout_type as 'all' | 'device') || 'all')
+    setScope(firmware?.release_status === 'published' && firmware.rollout_type !== 'device' ? 'all' : 'device')
     setTargets(firmware?.rollout_targets || '')
-    setRolloutPercent(firmware?.rollout_percent ?? 100)
+    setRolloutPercent(firmware?.release_status === 'draft' ? 100 : firmware?.rollout_percent ?? 100)
     setRollbackTo(
       firmware?.rollback_to_firmware_id != null && Number(firmware.rollback_to_firmware_id) > 0
         ? Number(firmware.rollback_to_firmware_id)
@@ -58,41 +59,35 @@ const FirmwarePublishModal: React.FC<FirmwarePublishModalProps> = ({
     if (!firmware) return []
     return publishedPeers
       .filter((fw) => Number(fw.id) !== Number(firmware.id)
+        && (!fw.signature_state || fw.signature_state === 'verified')
         && fw.model === firmware.model && fw.target_chip === firmware.target_chip
-        && fw.release_status === 'published')
+        && fw.release_status === 'published' && (fw.rollout_percent ?? 100) === 100 && (fw.rollout_type ?? 'all') === 'all')
       .map((fw) => ({
         label: `${fw.version}${fw.published_at ? ` · ${formatInTimezone(fw.published_at, timezone, 'YYYY-MM-DD HH:mm')}` : ''}`,
         value: Number(fw.id),
       }))
   }, [publishedPeers, firmware, timezone])
 
+  const allDevicesLabel = t(firmware?.model === unifiedPanelScope ? 'ota.publishScopeCVTE' : 'ota.publishScopeAll')
+  const devices = [...new Set(targets.split(/[,，\s]+/).filter(Boolean))]
+  const groups = publishedPeers.filter((peer) =>
+    peer.id !== firmware?.id && peer.model === firmware?.model && peer.target_chip === firmware?.target_chip &&
+    peer.release_status === 'published' && peer.rollout_type === 'device' && peer.rollout_targets)
+
   const handleOk = () => {
     if (rollbackTo != null && !peerOptions.some((p) => p.value === rollbackTo)) {
       setError(t('ota.rollbackTargetUnavailable'))
       return
     }
-    if (scope === 'device') {
-      const list = targets
-        .split(/[,，\s]+/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-      if (list.length === 0) {
-        setError(t('ota.publishTargetsRequired'))
-        return
-      }
+    if (scope === 'device' && !devices.length) {
+      setError(t('ota.publishTargetsRequired'))
+      return
     }
     setError('')
     onOk({
       rollout_percent: rolloutPercent,
       rollout_type: scope,
-      rollout_targets:
-        scope === 'device'
-          ? targets
-              .split(/[,，\s]+/)
-              .map((s) => s.trim())
-              .filter(Boolean)
-              .join(',')
-          : '',
+      rollout_targets: scope === 'device' ? devices.join(',') : '',
       rollback_to_firmware_id: rollbackTo,
     })
   }
@@ -111,13 +106,19 @@ const FirmwarePublishModal: React.FC<FirmwarePublishModalProps> = ({
       {firmware && (
         <>
           <Descriptions column={2} size="small" bordered style={{ marginBottom: 16 }}>
-            <Descriptions.Item label={t('ota.model')}>{firmware.model}</Descriptions.Item>
+            <Descriptions.Item label={t('ota.model')}>{firmwareModelLabel(firmware.model, t)}</Descriptions.Item>
             <Descriptions.Item label={t('ota.module')}>{firmwareModuleLabel(firmware.target_chip, t)}</Descriptions.Item>
             <Descriptions.Item label={t('ota.subVersion')}>{firmware.version}</Descriptions.Item>
             <Descriptions.Item label={t('ota.uploadTime')}>
               {formatInTimezone(firmware.created_at, timezone, 'YYYY-MM-DD HH:mm:ss')}
             </Descriptions.Item>
           </Descriptions>
+          {firmware.signature_state === 'pending' && (
+            <Alert type="info" showIcon message={t('ota.signatureAutoHint')} style={{ marginBottom: 12 }} />
+          )}
+          {(firmware.signature_state === 'missing' || firmware.signature_state === 'invalid') && (
+            <Alert type="warning" showIcon message={t('ota.signatureBlocked')} style={{ marginBottom: 12 }} />
+          )}
           <Alert type="info" showIcon message={t('ota.publishConfigDesc')} style={{ marginBottom: 16 }} />
         </>
       )}
@@ -127,13 +128,18 @@ const FirmwarePublishModal: React.FC<FirmwarePublishModalProps> = ({
             value={scope}
             onChange={(v) => setScope(v as 'all' | 'device')}
             options={[
-              { label: t('ota.publishScopeAll'), value: 'all' },
+              { label: allDevicesLabel, value: 'all' },
               { label: t('ota.publishScopeDevice'), value: 'device' },
             ]}
           />
         </Form.Item>
         {scope === 'device' && (
           <Form.Item label={t('ota.publishTargets')} required>
+            {groups.length > 0 && <div>
+              {t('ota.reuseTestGroup')}
+              {groups.map((peer) => <Button key={peer.id} type="link" size="small"
+                onClick={() => setTargets(peer.rollout_targets || '')}>{peer.version}</Button>)}
+            </div>}
             <Input.TextArea
               rows={3}
               value={targets}
@@ -143,8 +149,8 @@ const FirmwarePublishModal: React.FC<FirmwarePublishModalProps> = ({
           </Form.Item>
         )}
         <Form.Item label={t('ota.rolloutPercentLabel')}>
-          <Slider min={1} max={100} value={rolloutPercent} onChange={setRolloutPercent} marks={ROLLOUT_MARKS} />
-          <div style={{ color: '#999', fontSize: 12 }}>{t('ota.rolloutPercentHint')}</div>
+          <Slider min={0} max={100} value={rolloutPercent} onChange={setRolloutPercent} marks={ROLLOUT_MARKS} />
+          <div style={{ color: '#999', fontSize: 12 }}>{t('ota.firmwareScopeHint')}</div>
         </Form.Item>
         <Form.Item label={t('ota.publishRollbackTo')}>
           <Select
@@ -159,8 +165,9 @@ const FirmwarePublishModal: React.FC<FirmwarePublishModalProps> = ({
       </Form>
       {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 8 }} />}
       <div style={{ textAlign: 'right' }}>
-        <Tag color="blue">{scope === 'all' ? t('ota.publishScopeAll') : t('ota.publishScopeDevice')}</Tag>
-        <Tag color="geekblue">{rolloutPercent}%</Tag>
+        <Tag color="blue">{scope === 'all' ? allDevicesLabel : t('ota.publishScopeDevice')}</Tag>
+        {scope === 'device' && <Tag>{t('ota.selectedCount', { count: devices.length })}</Tag>}
+        <Tag color="geekblue">{rolloutPercent ? rolloutPercent + '%' : t('ota.paused')}</Tag>
       </div>
     </Modal>
   )

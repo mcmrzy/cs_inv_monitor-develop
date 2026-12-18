@@ -173,6 +173,15 @@ export const ALARM_CODE_LEVEL: Record<number, number> = {
   18944: 3,
   18945: 2,
   18946: 2,
+  18947: 2,
+  18948: 2,
+  18949: 2,
+  18950: 2,
+  18951: 2,
+  18952: 2,
+  18953: 2,
+  18954: 2,
+  18955: 2,
 }
 
 // 告警码到描述的映射
@@ -321,6 +330,24 @@ export const ALARM_CODE_MESSAGE: Record<number, string> = {
   18944: "逆变器通信中断",
   18945: "告警历史缺口（队列溢出）",
   18946: "告警寄存器数据未知或过期",
+  18947: "面板告警日志初始化失败",
+  18948: "面板告警记录写入失败",
+  18949: "面板告警上报异常",
+  18950: "面板告警时间未同步",
+  18951: "市电欠压",
+  18952: "市电过压",
+  18953: "市电断电",
+  18954: "市电欠频",
+  18955: "市电过频",
+}
+
+// The database and event APIs retain their original numeric IDs.
+export function displayAlarmCode(value: string | number | null | undefined): string {
+  const raw = String(value ?? '').trim()
+  const code = Number(raw)
+  return Number.isInteger(code) && code >= 0x4a07 && code <= 0x4a0b
+    ? 'W' + (33 + code - 0x4a07)
+    : raw || '-'
 }
 
 export function getAlarmMessageI18nKey(

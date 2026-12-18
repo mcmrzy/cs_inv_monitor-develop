@@ -23,7 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func overviewTestDB(t *testing.T) *pgxpool.Pool {
+func newOverviewTestDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	env := func(key, fallback string) string {
 		if value := os.Getenv(key); value != "" {
@@ -48,6 +48,13 @@ func overviewTestDB(t *testing.T) *pgxpool.Pool {
 		require.NoError(t, err)
 		admin.Close()
 	})
+	return pool
+}
+
+func overviewTestDB(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	ctx := context.Background()
+	pool := newOverviewTestDB(t)
 	root := filepath.Join("..", "..", "..")
 	schema, err := os.ReadFile(filepath.Join(root, "database", "schema.sql"))
 	require.NoError(t, err)
@@ -160,6 +167,7 @@ func TestOrganizationOverviewPostgres(t *testing.T) {
 		stream, err := dashboard.collectDashboardSSEData(ctx, plan, admin)
 		require.NoError(t, err)
 		require.Equal(t, int64(3), stream["deviceStats"].(map[string]any)["total"])
+		require.Equal(t, []any{}, data["recentAlarms"])
 	})
 	t.Run("summary and page two include more than one hundred descendant stations", func(t *testing.T) {
 		data := check("/stations?page=2&page_size=100", stations.List)
@@ -235,6 +243,66 @@ func TestOrganizationOverviewPostgres(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, float64(403), overviewRequest(t, adminActor, true, "/dashboard/statistics", dashboard.GetStatistics)["code"])
 	})
+}
+
+func TestDashboardStatisticsQueryErrorsPostgres(t *testing.T) {
+	pool := newOverviewTestDB(t)
+	ctx := context.Background()
+	// These tables isolate dashboard reads from Timescale policies and migrations.
+	_, err := pool.Exec(ctx, `
+		CREATE TABLE users(id bigint, status int, is_system_admin bool, deleted_at timestamptz, timezone text);
+		CREATE TABLE organization_memberships(id bigint, user_id bigint, root_tenant_id bigint, organization_id bigint, version bigint, status text, expires_at timestamptz);
+		CREATE TABLE organizations(id bigint, root_tenant_id bigint, status text, deleted_at timestamptz);
+		CREATE TABLE organization_closure(root_tenant_id bigint, ancestor_id bigint, descendant_id bigint);
+		CREATE TABLE devices(sn varchar(50), status int, deleted_at timestamptz);
+		CREATE TABLE device_latest_state(device_sn varchar(50), total_pv_energy float8);
+		CREATE TABLE device_energy_day(device_sn varchar(50), stat_date date, pv_energy float8, total_pv_energy float8);
+		CREATE TABLE alarms(id bigint, device_sn varchar(50), alarm_level int, fault_code text, fault_message text, occurred_at timestamptz);
+		INSERT INTO users VALUES (9700,1,true,NULL,'Asia/Shanghai');
+		INSERT INTO devices VALUES ('DASH-1',1,NULL);
+	`)
+	require.NoError(t, err)
+	actor := model.ActorContext{UserID: 9700, RootTenantID: 9700, OrganizationID: 9700, MembershipID: 9700, MembershipVersion: 1}
+	dashboard := NewDashboardHandler(pool, nil)
+	plan, admin, err := loadOverviewScope(ctx, pool, actor, true, "device")
+	require.NoError(t, err)
+	require.True(t, admin)
+
+	result := overviewRequest(t, actor, true, "/dashboard/statistics", dashboard.GetStatistics)
+	require.Equal(t, float64(0), result["code"], result)
+	data := result["data"].(map[string]any)
+	require.Equal(t, float64(0), data["todayEnergy"])
+	require.Equal(t, []any{}, data["recentAlarms"])
+
+	_, err = pool.Exec(ctx, `INSERT INTO alarms VALUES (1,'DASH-1',2,'E1','Fixture alarm',NOW())`)
+	require.NoError(t, err)
+	result = overviewRequest(t, actor, true, "/dashboard/statistics", dashboard.GetStatistics)
+	require.Equal(t, float64(0), result["code"], result)
+	alarms := result["data"].(map[string]any)["recentAlarms"].([]any)
+	require.Len(t, alarms, 1)
+	require.Equal(t, "Fixture alarm", alarms[0].(map[string]any)["fault_message"])
+
+	for _, tc := range []struct{ name, table, column string }{
+		{"today energy", "device_energy_day", "stat_date"},
+		{"recent alarms", "alarms", "fault_message"},
+	} {
+		t.Run("statistics reports a failed "+tc.name+" query", func(t *testing.T) {
+			_, err := pool.Exec(ctx, fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO unavailable_for_test", tc.table, tc.column))
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := pool.Exec(ctx, fmt.Sprintf("ALTER TABLE %s RENAME COLUMN unavailable_for_test TO %s", tc.table, tc.column))
+				require.NoError(t, err)
+			})
+			result := overviewRequest(t, actor, true, "/dashboard/statistics", dashboard.GetStatistics)
+			require.Equal(t, float64(500), result["code"], result)
+			require.Nil(t, result["data"])
+			if tc.table == "alarms" {
+				stream, err := dashboard.collectDashboardSSEData(ctx, plan, admin)
+				require.Error(t, err)
+				require.Nil(t, stream)
+			}
+		})
+	}
 }
 
 func TestDashboardCounterPolicyPostgres(t *testing.T) {

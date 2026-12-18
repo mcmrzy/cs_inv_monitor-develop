@@ -17,6 +17,7 @@ export interface ControlState {
 
 // ── 命令执行记录 ──
 export interface CommandRecord {
+  device_sn?: string
   task_id: string
   command_code: string
   status?: string
@@ -97,14 +98,16 @@ export const SYNC_STATUS_MAP: Record<string, { color: string; label_zh: string }
 // ── 命令阶段颜色映射 ──
 export const STAGE_MAP: Record<string, { color: string; label_zh: string }> = {
   pending: { color: 'default', label_zh: '等待中' },
+  sent: { color: 'processing', label_zh: '已发送' },
   acknowledged: { color: 'processing', label_zh: '设备已接收' },
   executing: { color: 'warning', label_zh: '执行中' },
   submitted: { color: 'warning', label_zh: '已保存并提交，设备生效未确认' },
   applied: { color: 'success', label_zh: '已生效' },
   completed: { color: 'success', label_zh: '已完成' },
-  success: { color: 'success', label_zh: '已完成' },
+  success: { color: 'warning', label_zh: '结果未确认' },
+  unknown: { color: 'warning', label_zh: '结果未知' },
   failed: { color: 'error', label_zh: '执行失败' },
-  timeout: { color: 'error', label_zh: '执行超时' },
+  timeout: { color: 'warning', label_zh: '执行超时，结果未知' },
   cancelled: { color: 'error', label_zh: '已取消' },
 }
 
@@ -132,9 +135,21 @@ export const DS = {
   transition: 'all 0.2s ease',
 } as const
 
-export function commandRecordPresentation(record: Pick<CommandRecord, 'status' | 'success' | 'response_data' | 'data'> & { stage?: string }) {
-  const failed = ['failed', 'timeout', 'cancelled'].includes(record.status ?? '')
-  const stage = failed || record.status === 'submitted' ? record.status! : record.stage ?? record.response_data?.stage ?? record.data?.stage ?? record.status ?? 'pending'
-  if (record.success === false && ['applied', 'completed', 'success'].includes(stage)) return STAGE_MAP.failed
-  return STAGE_MAP[stage] ?? { color: 'default', label_zh: stage }
+type Receipt = Pick<CommandRecord, 'status' | 'success' | 'response_data' | 'data'> & { stage?: string }
+
+export function commandStage(record: Receipt) {
+  const status = record.status
+  const stage = record.data?.stage ?? record.response_data?.stage ?? record.stage
+  if (status === 'timeout' || status === 'expired' || stage === 'timeout' || stage === 'expired') return 'timeout'
+  if ([status, stage].some((value) => ['failed', 'rejected', 'cancelled'].includes(value ?? '')) || record.success === false) return 'failed'
+  if (status === 'submitted' || stage === 'submitted') return 'submitted'
+  const actual = stage || status
+  if (actual === 'completed' || actual === 'applied') return 'applied'
+  if (actual === 'success' || actual === 'unconfirmed') return 'unknown'
+  if (actual === 'sent' || actual === 'acknowledged' || actual === 'executing') return actual
+  return 'pending'
+}
+
+export function commandRecordPresentation(record: Receipt) {
+  return STAGE_MAP[commandStage(record)]
 }

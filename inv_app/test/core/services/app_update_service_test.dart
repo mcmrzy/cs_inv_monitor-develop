@@ -1,15 +1,88 @@
 import 'package:dio/dio.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import 'package:inv_app/core/config/app_config.dart';
+import 'package:inv_app/core/services/android_app_update.dart';
 import 'package:inv_app/core/services/app_update_service.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late AppUpdateService service;
 
   setUp(() {
     service = AppUpdateService(Dio());
+  });
+
+  test('update check distinguishes unavailable and stable installation',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final dio = Dio();
+    final ids = <String?>[];
+    dio.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
+      ids.add(options.queryParameters['installation_id'] as String?);
+      if (ids.length == 1) {
+        handler.reject(DioException(requestOptions: options));
+      } else {
+        handler.resolve(Response(requestOptions: options, data: {
+          'code': 0,
+          'data': {if (ids.length == 3) 'has_update': false},
+        },),);
+      }
+    },),);
+    expect((await AppUpdateService(dio).checkUpdate(1)).checkFailed, isTrue);
+    expect((await AppUpdateService(dio).checkUpdate(1)).checkFailed, isTrue);
+    expect((await AppUpdateService(dio).checkUpdate(1)).checkFailed, isFalse);
+    expect(ids.first, hasLength(36));
+    expect(ids.toSet(), hasLength(1));
+  });
+
+  test('Android startup schedules updates without overwriting preferences',
+      () async {
+    const channel = MethodChannel('csergy/app_updates');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    MethodCall? initialization;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      initialization = call;
+      return null;
+    });
+
+    await AndroidAppUpdate.initialize();
+
+    expect(initialization?.method, 'initialize');
+    expect(initialization?.arguments, contains('check_url'));
+    expect(initialization?.arguments, isNot(contains('auto_download')));
+    expect(initialization?.arguments, isNot(contains('auto_install')));
+  });
+
+  test('offers a patch only for the exact base version and target digest', () {
+    final base = List.filled(64, 'a').join();
+    final patch = List.filled(64, 'b').join();
+    final target = List.filled(64, 'c').join();
+    final data = {
+      'base_version_code': 50,
+      'base_sha256': base,
+      'target_sha256': target,
+      'file_sha256': patch,
+      'file_size': 42,
+      'download_url': 'https://download.example.test/release.csad',
+    };
+    final update = AppUpdateDelta.parse(data, 50, target, 100);
+    expect(update?.baseHash, base);
+    expect(update?.hash, patch);
+    expect(AppUpdateDelta.parse(data, 49, target, 100), isNull);
+    expect(AppUpdateDelta.parse(data, 50, base, 100), isNull);
+    expect(AppUpdateDelta.parse(data, 50, target, 42), isNull);
+    expect(AppUpdateDelta.parse(null, 50, target, 100), isNull);
   });
 
   group('resolveCurrentVersionCode', () {

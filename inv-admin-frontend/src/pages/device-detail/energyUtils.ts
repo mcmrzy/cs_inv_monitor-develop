@@ -15,7 +15,21 @@ import { measuredGridPower } from '@/utils/gridPower'
 /** 实时数据新鲜度窗口（10 分钟） */
 export const REALTIME_FRESH_WINDOW_MS = 10 * 60 * 1000
 
+export interface DeviceLinks {
+  board?: string
+  inverter?: string
+  bms?: string
+  state?: string
+  sample_time?: string
+  mac?: string
+  wifi_rssi?: number
+  mqtt_connected?: boolean | number
+  reset_reason?: string
+  uptime_sec?: number
+}
+
 export interface RtEnvelope {
+  diagnostics?: DeviceLinks
   online: boolean
   dataTime: unknown
   realtime: Record<string, any>
@@ -24,6 +38,7 @@ export interface RtEnvelope {
 /** 将 realtime API 返回体归一化为 envelope */
 export function toRtEnvelope(body: any): RtEnvelope {
   return {
+    ...(body?.diagnostics ? { diagnostics: body.diagnostics } : {}),
     online: body?.online === true,
     dataTime: body?.data_time ?? null,
     realtime: body?.realtime ?? body ?? {},
@@ -43,6 +58,15 @@ export const isRealtimeFresh = (env?: RtEnvelope | null): boolean => {
   const ts = parseRtTimestamp(env.dataTime ?? env.realtime?.updated_at ?? env.realtime?.timestamp)
   if (!Number.isFinite(ts)) return true
   return Date.now() - ts <= REALTIME_FRESH_WINDOW_MS
+}
+
+/** Control requires a trustworthy sample timestamp even when the board is online. */
+export function controlRealtime(env?: RtEnvelope | null, now = Date.now()) {
+  if (!env?.online || ['offline', 'stale', 'inverter_fault'].includes(env.diagnostics?.state ?? '') ||
+    env.diagnostics?.board === 'offline' || ['offline', 'stale'].includes(env.diagnostics?.inverter ?? '')) return null
+  const ts = parseRtTimestamp(env.dataTime ?? env.realtime?.updated_at ?? env.realtime?.timestamp)
+  if (!Number.isFinite(ts) || now < ts || now - ts > 5 * 60_000) return null
+  return env.realtime
 }
 
 /** 从 envelope 提取新鲜 realtime 数据；不新鲜时返回 null（不得展示陈旧缓存值） */

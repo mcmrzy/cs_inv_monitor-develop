@@ -77,6 +77,7 @@ export interface Firmware {
   file_sha256: string
   security_version: number
   release_signature: string
+  signature_state?: 'pending' | 'verified' | 'missing' | 'invalid'
   changelog: string
   is_force: boolean
   created_at: string

@@ -387,7 +387,7 @@ class _AlarmDetailPageState extends State<AlarmDetailPage> {
                   ),
                 ),
                 Text(
-                  '$faultCode',
+                  AlarmCodeMapping.gridWarningLabel(faultCode) ?? '$faultCode',
                   style: TextStyle(
                     fontSize: 14.sp,
                     fontWeight: FontWeight.w700,

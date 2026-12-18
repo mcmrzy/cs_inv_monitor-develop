@@ -684,6 +684,10 @@ func TestBuildPermissionCode(t *testing.T) {
 	assert.Equal(t, "alerts:edit", rbac.buildPermissionCode("/api/v1/alerts/1/acknowledge", http.MethodPost, "alerts"))
 	assert.Equal(t, "alerts:create", rbac.buildPermissionCode("/api/v1/alerts", http.MethodPost, "alerts"))
 	assert.Equal(t, "devices:view", rbac.buildPermissionCode("/api/v1/devices/INV001/three-phase", http.MethodGet, "devices"))
+	assert.Equal(t, "devices:control", rbac.buildPermissionCode("/api/v1/devices/by-sn/INV001/energy-schedule", http.MethodPut, "devices"))
+	assert.Equal(t, "devices:control", rbac.buildPermissionCode("/api/v1/devices/by-sn/INV001/control-overrides", http.MethodPost, "devices"))
+	assert.Equal(t, "devices:control", rbac.buildPermissionCode("/api/v1/devices/by-sn/INV001/control-overrides/1", http.MethodDelete, "devices"))
+	assert.Equal(t, "devices:view", rbac.buildPermissionCode("/api/v1/devices/by-sn/INV001/energy-schedule/runs", http.MethodGet, "devices"))
 
 	// OTA control requests get ":control" action
 	controlRequests := []struct {

@@ -37,6 +37,13 @@ export function usePipelineHealthSSE(): UsePipelineHealthSSEReturn {
       esRef.current = null;
     }
 
+    setConnected(false);
+    setEvent(null);
+    if (typeof EventSource === 'undefined') {
+      // Keep the HTTP snapshot available on clients without streaming support.
+      setError('EventSource unavailable');
+      return;
+    }
     if (!token) {
       setError('No auth token');
       return;
@@ -68,6 +75,7 @@ export function usePipelineHealthSSE(): UsePipelineHealthSSEReturn {
     es.addEventListener('error', () => {
       if (!mountedRef.current) return;
       setConnected(false);
+      setEvent(null);
       // 浏览器 EventSource 内置重连，但连接彻底失败时需要手动处理
       if (es.readyState === EventSource.CLOSED) {
         failureCountRef.current += 1;

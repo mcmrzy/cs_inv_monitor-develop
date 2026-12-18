@@ -47,8 +47,8 @@ const AdvancedPanel: React.FC<AdvancedPanelProps> = ({ cfg, onBack }) => {
     const extras = [...new Set([...Object.keys(cfg.reported), ...Object.keys(cfg.desired)])]
       .filter((k) => !cfg.schemaMap.has(k))
       .sort()
-    return [...registered, ...extras]
-  }, [cfg.schemaItems, cfg.schemaMap, cfg.reported, cfg.desired])
+    return [...registered, ...extras].filter((key) => !cfg.lead || !key.startsWith('set_soc_'))
+  }, [cfg.schemaItems, cfg.schemaMap, cfg.reported, cfg.desired, cfg.lead])
 
   const breadcrumb = (
     <Breadcrumb

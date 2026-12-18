@@ -847,7 +847,25 @@ func (s *DeviceService) GetControlCapabilitiesBySN(ctx context.Context, sn strin
 	if err != nil || modelID == 0 {
 		return []repository.CommandCapability{}, nil
 	}
-	return s.modelRepo.GetCommandCapabilitiesByModelID(ctx, modelID)
+	caps, err := s.modelRepo.GetCommandCapabilitiesByModelID(ctx, modelID)
+	if err != nil {
+		return nil, err
+	}
+	assigned, reported, firmware, err := s.modelRepo.ControlIdentity(ctx, sn)
+	if err != nil {
+		return nil, err
+	}
+	for i, c := range caps {
+		if !c.IsEnabled {
+			caps[i].DisabledReason = "disabled"
+			continue
+		}
+		if reason := commandCompatibility(c, assigned, reported, firmware); reason != "" {
+			caps[i].IsEnabled = false
+			caps[i].DisabledReason = reason
+		}
+	}
+	return s.restrictControllerCapabilities(ctx, sn, caps)
 }
 
 func (s *DeviceService) GetControlFieldsBySN(ctx context.Context, sn string) ([]model.DeviceModelField, error) {
@@ -906,6 +924,15 @@ func (s *DeviceService) SendCommand(ctx context.Context, sn, cmdType string, par
 		return "", fmt.Errorf("device server URL not configured")
 	}
 
+	if err := s.checkControllerCommand(ctx, sn, cmdType); err != nil {
+		return "", err
+	}
+	if s.preconditionChecker != nil {
+		if err := s.preconditionChecker.checkACSample(ctx, sn, cmdType); err != nil {
+			return "", err
+		}
+	}
+
 	// 生成唯一任务ID
 	taskID := generateTaskID()
 	args, hasV2Spec, err := s.modelRepo.BuildCommandArgs(ctx, sn, cmdType, params)
@@ -923,16 +950,16 @@ func (s *DeviceService) SendCommand(ctx context.Context, sn, cmdType string, par
 
 	// 2. 构造命令体
 	cmdBody := map[string]interface{}{
-		"command": cmdType,
-		"params":  params,
-		"task_id": taskID,
+		"command":    cmdType,
+		"params":     params,
+		"task_id":    taskID,
+		"expires_at": time.Now().Add(5 * time.Minute).Unix(),
 	}
 	if hasV2Spec {
 		cmdBody["v"] = 1
 		cmdBody["t"] = time.Now().Unix()
 		cmdBody["cmd"] = cmdType
 		cmdBody["args"] = args
-		cmdBody["expires_at"] = time.Now().Add(5 * time.Minute).Unix()
 	}
 	body, err := json.Marshal(cmdBody)
 	if err != nil {
@@ -956,22 +983,13 @@ func (s *DeviceService) SendCommand(ctx context.Context, sn, cmdType string, par
 	if err != nil {
 		logger.Error("SendCommand HTTP call failed",
 			zap.String("sn", sn), zap.String("cmd", cmdType), zap.Error(err))
-		_ = s.repo.UpdateCommandLogStatus(ctx, taskID, "failed", "发送失败: "+err.Error())
-		return "", fmt.Errorf("send command to device server: %w", err)
+		return s.unconfirmedDelivery(ctx, taskID, "发送结果未知，请查询原任务，勿重复发送")
 	}
 	defer resp.Body.Close()
 
 	// 4. 设备离线时，存入 Redis 离线队列
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		_ = s.repo.UpdateCommandLogStatus(ctx, taskID, "queued", fmt.Sprintf("设备 %s 离线，命令已排队等待发送", sn))
-		if s.cache != nil {
-			queueKey := "device:cmd:queue:" + sn
-			_ = s.cache.RPush(ctx, queueKey, body).Err()
-			_ = s.cache.Expire(ctx, queueKey, 5*time.Minute).Err()
-			logger.Info("Command queued for offline device",
-				zap.String("sn", sn), zap.String("task_id", taskID))
-		}
-		return taskID, nil // 命令已排队，可通过 task_id 跟踪
+		return s.queueOfflineCommand(ctx, sn, taskID, cmdType, body, false)
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
@@ -1048,8 +1066,8 @@ func (s *DeviceService) ScanLocalNetwork(ctx context.Context, userID int64) ([]*
 	return []*model.Device{}, nil
 }
 
-func (s *DeviceService) GetCommandHistory(ctx context.Context, sn string, page, pageSize int) ([]map[string]interface{}, int64, error) {
-	return s.repo.GetCommandHistory(ctx, sn, page, pageSize)
+func (s *DeviceService) GetCommandHistory(ctx context.Context, sn string, page, pageSize int, taskID ...string) ([]map[string]interface{}, int64, error) {
+	return s.repo.GetCommandHistory(ctx, sn, page, pageSize, taskID...)
 }
 
 func (s *DeviceService) GetTelemetryData(ctx context.Context, sn, startTime, endTime, granularity string) ([]map[string]interface{}, error) {

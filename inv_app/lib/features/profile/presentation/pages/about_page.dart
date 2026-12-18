@@ -1,8 +1,10 @@
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:inv_app/core/config/app_config.dart';
+import 'package:inv_app/core/services/android_app_update.dart';
 import 'package:inv_app/core/services/app_update_service.dart';
 import 'package:inv_app/core/services/service_locator.dart';
 import 'package:inv_app/core/theme/app_theme.dart';
@@ -27,15 +29,49 @@ class _AboutPageState extends State<AboutPage> {
   /// 与编译产物始终一致；读取失败回退编译期常量。
   String _displayVersion = AppConfig.version;
   bool _checkingUpdate = false;
+  bool _savingUpdatePreferences = false;
+  ({bool download, bool install, bool supportsSilent})? _updatePreferences;
 
   @override
   void initState() {
     super.initState();
     _loadDisplayVersion();
+    if (Platform.isAndroid) _loadUpdatePreferences();
     if (widget.autoCheck) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && !_checkingUpdate) _checkForUpdates();
       });
+    }
+  }
+
+  Future<void> _loadUpdatePreferences() async {
+    try {
+      final preferences = await AndroidAppUpdate.preferences();
+      if (mounted) setState(() => _updatePreferences = preferences);
+    } catch (_) {
+      // The regular updater remains available if native scheduling is unavailable.
+    }
+  }
+
+  Future<void> _saveUpdatePreferences({
+    required bool download,
+    required bool install,
+  }) async {
+    if (_savingUpdatePreferences) return;
+    setState(() => _savingUpdatePreferences = true);
+    try {
+      await AndroidAppUpdate.configure(download: download, install: install);
+    } catch (_) {
+      if (mounted) {
+        AppToast.show(
+          context,
+          AppLocalizations.of(context)!.str('app_update_preferences_failed'),
+          type: ToastType.error,
+        );
+      }
+    } finally {
+      await _loadUpdatePreferences();
+      if (mounted) setState(() => _savingUpdatePreferences = false);
     }
   }
 
@@ -110,6 +146,7 @@ class _AboutPageState extends State<AboutPage> {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
+    final preferences = _updatePreferences;
     return Scaffold(
       appBar: AppBar(title: Text(l10n.aboutUs)),
       body: ListView(
@@ -138,6 +175,32 @@ class _AboutPageState extends State<AboutPage> {
                   : const Icon(Icons.chevron_right_rounded),
               onTap: _checkingUpdate ? null : _checkForUpdates,
             ),
+            if (preferences != null)
+              SettingsSwitchRow(
+                icon: Icons.cloud_download_outlined,
+                accent: AppColors.blue,
+                title: l10n.str('app_update_auto_download'),
+                subtitle: l10n.str('app_update_auto_download_desc'),
+                value: preferences.download,
+                enabled: !_savingUpdatePreferences,
+                onChanged: (value) => _saveUpdatePreferences(
+                  download: value,
+                  install: preferences.install,
+                ),
+              ),
+            if (preferences?.supportsSilent == true)
+              SettingsSwitchRow(
+                icon: Icons.install_mobile_outlined,
+                accent: AppColors.blue,
+                title: l10n.str('app_update_auto_install'),
+                subtitle: l10n.str('app_update_auto_install_desc'),
+                value: preferences!.install,
+                enabled: preferences.download && !_savingUpdatePreferences,
+                onChanged: (value) => _saveUpdatePreferences(
+                  download: preferences.download,
+                  install: value,
+                ),
+              ),
           ]),
           SizedBox(height: 24.h),
           SettingsSectionTitle(

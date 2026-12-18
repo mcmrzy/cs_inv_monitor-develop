@@ -115,6 +115,30 @@ void main() {
   });
   tearDown(() async => getIt.reset());
 
+  testWidgets('panel BMS shows 32 cells and no invented index for extrema', (tester) async {
+    final data = <String, dynamic>{
+      'layout': 1, 'protocol': 'CSERGY', 'age_ms': 200, 'bms_online': 1,
+      'expires_at': now.add(const Duration(seconds: 210)).toIso8601String(),
+      'voltage': 105.6, 'current': -1.3, 'soc': 25.5, 'soc_raw': 255,
+      'vendor_warning': 1, 'vendor_protection': 0, 'charge_limit_v': 110.0,
+      'charge_limit_a': 12.0, 'charge_allowed': true,
+      'cell_voltages': List.generate(32, (i) => 3300+i),
+    };
+    await surface(tester, data);
+    expect(find.text('105.60 V'), findsOneWidget);
+    expect(find.text('110.0 V · 12.0 A'), findsOneWidget);
+    await tab(tester, 1);
+    expect(find.text('3331'), findsOneWidget);
+    expect(find.text('C32'), findsWidgets);
+    await surface(tester, {...data, 'protocol': 'PYLON', 'cell_voltages': [],
+      'min_cell_voltage': 3300, 'max_cell_voltage': 3319,
+    });
+    await tester.pump();
+    expect(find.text('19 mV'), findsWidgets);
+    expect(find.text('C00'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
       'production page prefers CMD08 and retains snapshot on refresh failure',
       (tester) async {
@@ -228,6 +252,28 @@ void main() {
       expect(find.text('--'), findsWidgets);
       await tester.pumpWidget(const SizedBox());
     }
+  });
+
+  testWidgets('invalid SOC is unavailable while real zero remains a reading',
+      (tester) async {
+    for (final value in [-0.1, 100.1]) {
+      await surface(tester, {...fixture(), 'soc': value});
+      expect(find.text('${value.toStringAsFixed(1)} %'), findsNothing);
+      expect(find.text('51.24 V'), findsOneWidget);
+      expect(find.bySemanticsLabel('SOC --'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    }
+    await surface(tester, {...fixture(), 'soc': 0, 'current': 0});
+    expect(find.text('0.0 %'), findsOneWidget);
+    expect(find.text('0.00 A'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('expired overview hides live battery count with other readings',
+      (tester) async {
+    await surface(tester, fixture(expired: true));
+    expect(find.text('Battery count: 2'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('missing and reserved operating state never imply no activity',
@@ -493,7 +539,8 @@ void main() {
         await tester.runAsync(() async {
           final font = FontLoader('Roboto')
             ..addFont(
-                File(previewFont).readAsBytes().then(ByteData.sublistView),);
+              File(previewFont).readAsBytes().then(ByteData.sublistView),
+            );
           await font.load();
           final icons = FontLoader('MaterialIcons')
             ..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'));
@@ -501,11 +548,14 @@ void main() {
         });
       }
       await pumpMinimalApp(
-          tester,
-          RepaintBoundary(
-              key: boundary, child: const DeviceStoragePage(sn: 'SN'),),
-          locale: Locale(language),
-          theme: ThemeData.dark(useMaterial3: true),);
+        tester,
+        RepaintBoundary(
+          key: boundary,
+          child: const DeviceStoragePage(sn: 'SN'),
+        ),
+        locale: Locale(language),
+        theme: ThemeData.dark(useMaterial3: true),
+      );
       expect(find.text('51.20 V'), findsOneWidget);
       expect(find.text('-614 W'), findsOneWidget);
       expect(tester.takeException(), isNull);

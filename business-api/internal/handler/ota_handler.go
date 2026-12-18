@@ -3,11 +3,13 @@ package handler
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"inv-api-server/internal/config"
 	"inv-api-server/internal/middleware"
 	"inv-api-server/internal/model"
+	"inv-api-server/internal/otarelease"
 	"inv-api-server/internal/repository"
 	"inv-api-server/internal/service"
 	"inv-api-server/pkg/apkmeta"
@@ -353,6 +355,28 @@ func (h *OTAHandler) CreateFirmware(c *gin.Context) {
 		}
 		defer f.Close()
 
+		var header [26]byte
+		n, _ := f.ReadAt(header[:], 0)
+		isCVTE := n >= 2 && header[0] == 0x18 && header[1] == 0xbe
+		suffix := otarelease.CVTESuffix(model)
+		if isCVTE || (suffix != "" && targetChip == "dsp") || strings.Contains(strings.ToLower(version), "-cvte") {
+			if suffix == "" || targetChip != "dsp" {
+				response.Error(c, 400, "CVTE 主控固件请选择对应的 2KU、3KU、6KU 并机或 12KU 型号及 DSP 模块")
+				return
+			}
+			if !strings.EqualFold(filepath.Ext(file.Filename), ".bin") || otarelease.CVTEImageSuffix(header[:n], file.Size) != suffix {
+				response.Error(c, 400, "原厂 BIN 包头或长度与所选机型不匹配，请核对型号和文件")
+				return
+			}
+			if !otarelease.CVTEMatches(model, targetChip, version) {
+				if model == "6KU" {
+					response.Error(c, 400, "6KU 并机主控请填写准确的主、次版本")
+				} else {
+					response.Error(c, 400, "请填写该机型的目标 APP 版本（x.y.z），并使用新版上传页面")
+				}
+				return
+			}
+		}
 		// 版本号以固件本体为权威来源：ESP 读镜像内嵌版本，其余芯片回退文件名。
 		if version == "" {
 			version = detectFirmwareVersion(f, targetChip, file.Filename)
@@ -379,6 +403,11 @@ func (h *OTAHandler) CreateFirmware(c *gin.Context) {
 			return
 		}
 
+		// Close before rename so failed validation can also clean up on Windows.
+		if err := f.Close(); err != nil {
+			response.Error(c, 500, "读取文件失败")
+			return
+		}
 		filename := fmt.Sprintf("%s_%s_%d%s", model, version, time.Now().UnixNano(), filepath.Ext(file.Filename))
 		savePath := filepath.Join(firmwareUploadDir(), filename)
 		if err := os.Rename(tmpPath, savePath); err != nil {
@@ -412,6 +441,12 @@ func (h *OTAHandler) CreateFirmware(c *gin.Context) {
 		if err := service.ValidateFirmwareRequest(fw); err != nil {
 			response.Error(c, 400, err.Error())
 			return
+		}
+		if model == otarelease.UnifiedScope {
+			if err := otarelease.CheckUnifiedImage(firmwareUploadDir(), filename, version, fileSize, sha256Hex); err != nil {
+				response.Error(c, 400, err.Error())
+				return
+			}
 		}
 		created, err := h.otaService.CreateFirmware(c.Request.Context(), fw)
 		if err != nil {
@@ -447,6 +482,14 @@ func (h *OTAHandler) CreateFirmware(c *gin.Context) {
 		return
 	}
 
+	if (strings.EqualFold(strings.TrimSpace(req.TargetChip), "dsp") && otarelease.CVTESuffix(strings.TrimSpace(req.Model)) != "") || strings.Contains(strings.ToLower(req.Version), "-cvte") {
+		response.Error(c, 400, "CVTE 主控须上传原厂 BIN 文件")
+		return
+	}
+	if strings.TrimSpace(req.Model) == otarelease.UnifiedScope {
+		response.Error(c, 400, "视源机型通用固件须上传面板应用 BIN")
+		return
+	}
 	fw := &service.CreateFirmwareReq{
 		HardwareVersions: req.HardwareVersions,
 		BoardCodes:       req.BoardCodes,
@@ -1033,15 +1076,18 @@ func (h *OTAHandler) CheckAppUpdate(c *gin.Context) {
 
 	versionCode := parseInt(versionCodeStr)
 
-	userID := middleware.GetUserID(c)
-	latest, hasUpdate, err := h.otaService.CheckAppUpdate(c.Request.Context(), platform, versionCode, userID)
-	if err != nil {
-		// 没有记录也算无更新
+	latest, hasUpdate, err := h.otaService.CheckAppUpdate(c.Request.Context(), platform, versionCode, c.Query("installation_id"))
+	if errors.Is(err, pgx.ErrNoRows) {
 		response.Success(c, gin.H{"has_update": false})
 		return
 	}
+	if err != nil {
+		logger.Error("App update lookup failed", zap.Error(err))
+		response.InternalError(c, "查询更新失败，请稍后重试")
+		return
+	}
 
-	response.Success(c, gin.H{
+	result := gin.H{
 		"has_update":            hasUpdate,
 		"latest_version_code":   latest.VersionCode,
 		"latest_version_name":   latest.VersionName,
@@ -1055,13 +1101,19 @@ func (h *OTAHandler) CheckAppUpdate(c *gin.Context) {
 		"changelog":             latest.Changelog,
 		"is_force":              latest.IsForce,
 		"min_supported_version": latest.MinSupportedVersion,
-		"should_force_update":   latest.IsForce || (latest.MinSupportedVersion > 0 && versionCode < latest.MinSupportedVersion),
-	})
+		"should_force_update":   hasUpdate && (latest.IsForce || (latest.MinSupportedVersion > 0 && versionCode < latest.MinSupportedVersion)),
+	}
+	if hasUpdate && platform == "android" && c.Query("delta_format") == "csad1" {
+		result["background_eligible"] = latest.RolloutPercentage == 100
+		if patch := loadAppDelta(filepath.Join(firmwareUploadDir(), filepath.FromSlash(appPackageSubdir)), latest, versionCode); patch != nil {
+			patch.DownloadURL = h.otaService.BuildAppDownloadURL(patch.DownloadURL)
+			result["delta"] = patch
+		}
+	}
+	response.Success(c, result)
 }
 
-// GetLatestAppRelease 公开下载页使用的外观接口：返回指定平台最新的已发布版本。
-// 与 CheckAppUpdate 的差别：不做灰度过滤（下载页面向所有访客，展示最新已发布版本），
-// 不涉及任何用户数据；meta 字段用于展示文件名、体积与摘要。
+// GetLatestAppRelease 公开下载页只展示全量发布的稳定版本。
 func (h *OTAHandler) GetLatestAppRelease(c *gin.Context) {
 	platform := strings.ToLower(strings.TrimSpace(c.DefaultQuery("platform", "android")))
 	if platform != "android" && platform != "ios" {
@@ -1070,8 +1122,11 @@ func (h *OTAHandler) GetLatestAppRelease(c *gin.Context) {
 	}
 
 	latest, err := h.otaService.GetLatestAppVersion(c.Request.Context(), platform)
-	if err != nil || latest == nil {
-		// 尚未发布任何版本不是错误：下载页需要据此优雅降级。
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		response.InternalError(c, "查询版本失败，请稍后重试")
+		return
+	}
+	if latest == nil {
 		response.Success(c, gin.H{"available": false})
 		return
 	}
@@ -1128,8 +1183,9 @@ func (h *OTAHandler) CreateAppVersion(c *gin.Context) {
 		return
 	}
 
-	if req.RolloutPercentage <= 0 {
-		req.RolloutPercentage = 100
+	if req.RolloutPercentage < 0 || req.RolloutPercentage > 100 {
+		response.Error(c, 400, "灰度比例需在0-100之间")
+		return
 	}
 
 	v := &model.AppVersion{
@@ -1156,15 +1212,25 @@ func (h *OTAHandler) CreateAppVersion(c *gin.Context) {
 		fmt.Sprintf("%d", v.ID),
 		fmt.Sprintf(`{"platform":%q,"version_name":%q,"version_code":%d,"rollout_percentage":%d}`,
 			req.Platform, req.VersionName, req.VersionCode, req.RolloutPercentage))
-	h.notifyAppRelease(c, v, req.VersionName, req.Changelog, req.RolloutPercentage)
+	h.notifyAppRelease(c, v)
 	h.refreshAppReleaseCache()
 	response.Success(c, v)
+}
+
+func parseAppRollout(raw string) (int, bool) {
+	n, err := strconv.Atoi(raw)
+	return n, err == nil && n >= 0 && n <= 100
 }
 
 // createAppVersionFromPackage 上传 APK 并落库：安装包元数据以文件本体为准。
 func (h *OTAHandler) createAppVersionFromPackage(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxAppPackageSize)
 
+	percentage, valid := parseAppRollout(c.DefaultPostForm("rollout_percentage", "0"))
+	if !valid {
+		response.Error(c, 400, "灰度比例需在0-100之间")
+		return
+	}
 	platform := strings.ToLower(strings.TrimSpace(c.PostForm("platform")))
 	if platform == "" {
 		platform = "android"
@@ -1253,11 +1319,8 @@ func (h *OTAHandler) createAppVersionFromPackage(c *gin.Context) {
 		Changelog:           c.PostForm("changelog"),
 		IsForce:             c.PostForm("is_force") == "true",
 		MinSupportedVersion: parseInt(c.PostForm("min_supported_version")),
-		RolloutPercentage:   parseInt(c.PostForm("rollout_percentage")),
+		RolloutPercentage:   percentage,
 		CreatedBy:           middleware.GetUserID(c),
-	}
-	if v.RolloutPercentage <= 0 || v.RolloutPercentage > 100 {
-		v.RolloutPercentage = 100
 	}
 
 	if err := h.otaService.CreateAppVersion(c.Request.Context(), v); err != nil {
@@ -1266,48 +1329,30 @@ func (h *OTAHandler) createAppVersionFromPackage(c *gin.Context) {
 		return
 	}
 	keepFile = true
+	h.buildAppDeltas(c.Request.Context(), v, dstDir)
 
 	h.logOTAAuditTyped(c, "app_version_upload", "app_version",
 		fmt.Sprintf("%d", v.ID),
 		fmt.Sprintf(`{"platform":%q,"version_name":%q,"version_code":%d,"file_size":%d,"rollout_percentage":%d}`,
 			v.Platform, v.VersionName, v.VersionCode, v.FileSize, v.RolloutPercentage))
-	h.notifyAppRelease(c, v, v.VersionName, v.Changelog, v.RolloutPercentage)
+	h.notifyAppRelease(c, v)
 	h.refreshAppReleaseCache()
 	response.Success(c, v)
 }
 
-// notifyAppRelease 发布新版本后推送通知（全量广播或按灰度比例定向推送）。
-func (h *OTAHandler) notifyAppRelease(c *gin.Context, v *model.AppVersion, versionName, changelog string, rolloutPercentage int) {
-	if h.jpushService == nil {
+// Push recipients are users, not installations. Only broadcast public releases.
+// Staged installations learn about their eligible upgrade via /app/check.
+func (h *OTAHandler) notifyAppRelease(c *gin.Context, v *model.AppVersion) {
+	if h.jpushService == nil || v.RolloutPercentage != 100 || v.IsRolledBack {
 		return
 	}
-	content := fmt.Sprintf("v%s", versionName)
-	if len(changelog) > 100 {
-		content += ": " + changelog[:100] + "..."
-	} else if changelog != "" {
-		content += ": " + changelog
+	content := "v" + v.VersionName
+	if note := []rune(v.Changelog); len(note) > 100 {
+		content += ": " + string(note[:100]) + "…"
+	} else if len(note) > 0 {
+		content += ": " + v.Changelog
 	}
-
-	if rolloutPercentage >= 100 {
-		h.jpushService.SendBroadcastAsync(c.Request.Context(), "APP新版本发布", content, map[string]string{
-			"notify_type": "app_update",
-		})
-		log.Printf("[CreateAppVersion] broadcast push sent: platform=%s, version=%s", v.Platform, versionName)
-		return
-	}
-
-	// 灰度推送：查询所有用户，按比例选取
-	userIDs, err := h.otaService.GetAllUserIDs(c.Request.Context())
-	if err != nil || len(userIDs) == 0 {
-		return
-	}
-	selected := service.SelectByRollout(userIDs, v.ID, rolloutPercentage)
-	if len(selected) == 0 {
-		return
-	}
-	h.jpushService.SendNotificationAsync(c.Request.Context(), selected, "app_update", "", "APP新版本发布", content)
-	log.Printf("[CreateAppVersion] grayscale push sent: platform=%s, version=%s, percent=%d, users=%d",
-		v.Platform, versionName, rolloutPercentage, len(selected))
+	h.jpushService.SendBroadcastAsync(c.Request.Context(), "APP新版本发布", content, map[string]string{"notify_type": "app_update"})
 }
 
 // ListAppVersions 列出App版本（管理员）
@@ -1362,6 +1407,7 @@ func (h *OTAHandler) UpdateAppVersionRollout(c *gin.Context) {
 	}
 	h.logOTAAuditTyped(c, "app_version_rollout", "app_version", fmt.Sprintf("%d", id),
 		fmt.Sprintf(`{"percentage":%d}`, req.Percentage))
+	h.refreshAppReleaseCache()
 	response.SuccessWithMessage(c, "灰度比例已更新", nil)
 }
 
@@ -1391,8 +1437,9 @@ func (h *OTAHandler) RestoreAppVersion(c *gin.Context) {
 	var req struct {
 		Percentage int `json:"percentage"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		req.Percentage = 100
+	if err := c.ShouldBindJSON(&req); err != nil || req.Percentage < 0 || req.Percentage > 100 {
+		response.Error(c, 400, "灰度比例需在0-100之间")
+		return
 	}
 	if err := h.otaService.RestoreAppVersion(c.Request.Context(), int64(id), req.Percentage); err != nil {
 		response.Error(c, 500, "恢复失败")
@@ -1612,18 +1659,31 @@ func (h *OTAHandler) GetPackageUpgradeDetails(c *gin.Context) {
 
 // ========== 升级任务管理 ==========
 
+// Keep the legacy full-cohort default only for an omitted field. Explicit null,
+// zero and malformed percentages must never expand a task to all devices.
+func taskRolloutPercent(raw json.RawMessage) (int, error) {
+	if len(raw) == 0 {
+		return 100, nil
+	}
+	var percent int
+	if err := json.Unmarshal(raw, &percent); err != nil || percent < 1 || percent > 100 {
+		return 0, service.ErrInvalidTaskRollout
+	}
+	return percent, nil
+}
+
 // CreateUpgradeTask 创建升级任务
 func (h *OTAHandler) CreateUpgradeTask(c *gin.Context) {
 	var req struct {
-		Name           string   `json:"name"`
-		TaskType       string   `json:"task_type" binding:"required"`
-		FirmwareID     *int64   `json:"firmware_id"`
-		PackageID      *int64   `json:"package_id"`
-		Model          string   `json:"model"`
-		DeviceSNs      []string `json:"device_sns" binding:"required"`
-		ExecuteMode    string   `json:"execute_mode"`
-		ScheduledAt    string   `json:"scheduled_at"`
-		RolloutPercent int      `json:"rollout_percent"`
+		Name           string          `json:"name"`
+		TaskType       string          `json:"task_type" binding:"required"`
+		FirmwareID     *int64          `json:"firmware_id"`
+		PackageID      *int64          `json:"package_id"`
+		Model          string          `json:"model"`
+		DeviceSNs      []string        `json:"device_sns" binding:"required"`
+		ExecuteMode    string          `json:"execute_mode"`
+		ScheduledAt    string          `json:"scheduled_at"`
+		RolloutPercent json.RawMessage `json:"rollout_percent"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Error(c, 400, "invalid request: "+err.Error())
@@ -1640,8 +1700,10 @@ func (h *OTAHandler) CreateUpgradeTask(c *gin.Context) {
 	if req.ExecuteMode == "" {
 		req.ExecuteMode = "manual"
 	}
-	if req.RolloutPercent <= 0 || req.RolloutPercent > 100 {
-		req.RolloutPercent = 100
+	rolloutPercent, err := taskRolloutPercent(req.RolloutPercent)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
 	}
 
 	var scheduledAt *time.Time
@@ -1675,10 +1737,14 @@ func (h *OTAHandler) CreateUpgradeTask(c *gin.Context) {
 		DeviceSNs:      req.DeviceSNs,
 		ExecuteMode:    req.ExecuteMode,
 		ScheduledAt:    scheduledAt,
-		RolloutPercent: req.RolloutPercent,
+		RolloutPercent: rolloutPercent,
 		CreatedBy:      userID,
 	})
 	if err != nil {
+		if errors.Is(err, service.ErrInvalidTaskRollout) || errors.Is(err, service.ErrEmptyTaskRollout) {
+			response.BadRequest(c, err.Error())
+			return
+		}
 		log.Printf("[CreateUpgradeTask] error: %v", err)
 		response.Error(c, 500, "创建升级任务失败: "+err.Error())
 		return
@@ -1689,7 +1755,7 @@ func (h *OTAHandler) CreateUpgradeTask(c *gin.Context) {
 	}
 	h.logOTAAuditTyped(c, "upgrade_task_create", "upgrade_task", taskID,
 		fmt.Sprintf(`{"name":%q,"device_count":%d,"execute_mode":%q,"rollout_percent":%d,"firmware_id":%v}`,
-			req.Name, len(req.DeviceSNs), req.ExecuteMode, req.RolloutPercent, req.FirmwareID))
+			req.Name, len(req.DeviceSNs), req.ExecuteMode, rolloutPercent, req.FirmwareID))
 	response.Success(c, task)
 }
 

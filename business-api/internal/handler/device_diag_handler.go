@@ -106,29 +106,50 @@ func (h *DeviceHandler) GetHealthHistory(c *gin.Context) {
 	response.Success(c, points)
 }
 
-// GetConfigSchema 返回该设备型号允许写入的配置参数 schema。
+// GetConfigSchema returns writable schemas and optionally the model's read-only panel inventory.
 // 元数据来自全局 device_config_schema，可用性由 device_model_commands（按 model_id + is_enabled）裁剪，
 // 与 /control 下发校验同源，避免 UI 展示型号不支持的参数（如 set_battery_type）。
 func (h *DeviceHandler) GetConfigSchema(c *gin.Context) {
 	sn := c.Param("sn")
+	userID := middleware.GetUserID(c)
+	if !middleware.GetIsSystemAdmin(c) && !h.deviceService.HasPermission(c.Request.Context(), userID, sn) {
+		response.Error(c, 403, "permission denied")
+		return
+	}
+	includeCatalog := c.Query("include_catalog") == "true"
 	rows, err := h.db.Query(c.Request.Context(), `
-		SELECT s.param_key, s.group_code, COALESCE(s.sub_group, ''), s.control_type,
-		       s.scale, COALESCE(s.unit, ''), s.min, s.max, COALESCE(s.enum_map, '{}'::jsonb),
-		       s.step, s.permission_code, COALESCE(s.confirmation_mode, ''),
-		       s.display_name_key, s.sort_order, COALESCE(s.visibility, '{}'::jsonb),
-		       COALESCE(s.validation, '{}'::jsonb)
-		FROM device_config_schema s
-		WHERE EXISTS (
-			SELECT 1 FROM devices d
-			JOIN device_model_commands c ON c.model_id = COALESCE(
-				d.model_id,
-				(SELECT dm.id FROM device_models dm
-				 WHERE dm.model_code = d.model AND dm.lifecycle_status != 'retired' LIMIT 1)
-			)
-			WHERE d.sn = $1 AND d.deleted_at IS NULL
-			  AND c.command_code = s.param_key AND c.is_enabled
+		SELECT s.param_key, s.group_code, COALESCE(s.sub_group, ''),
+		       CASE WHEN o.enum_map IS NULL THEN s.control_type ELSE 'enum' END,
+		       s.scale, COALESCE(s.unit, ''), COALESCE(o.min,s.min), COALESCE(o.max,s.max),
+		       COALESCE(o.enum_map, s.enum_map, '{}'::jsonb),
+		       s.step, s.permission_code,
+		       CASE WHEN o.param_key IS NULL THEN COALESCE(s.confirmation_mode, '')
+		            ELSE COALESCE(c.confirmation_mode, s.confirmation_mode, '') END,
+		       s.display_name_key, s.sort_order, COALESCE(o.visibility, s.visibility, '{}'::jsonb),
+		       COALESCE(o.validation, s.validation, '{}'::jsonb), c.catalog_access
+		FROM devices d
+		JOIN device_models m ON m.id = COALESCE(
+			d.model_id,
+			(SELECT dm.id FROM device_models dm
+			 WHERE dm.model_code = d.model AND dm.lifecycle_status != 'retired' LIMIT 1)
 		)
-		ORDER BY s.group_code, s.sort_order, s.param_key`, sn)
+		JOIN LATERAL (
+			SELECT cmd.command_code, cmd.confirmation_mode, ''::text AS catalog_access
+			FROM device_model_commands cmd WHERE cmd.model_id = m.id AND cmd.is_enabled
+			UNION ALL
+			SELECT entry.key, NULL::text, entry.value
+			FROM jsonb_each_text(CASE
+				WHEN $2 AND m.is_active AND m.lifecycle_status != 'retired'
+				     AND jsonb_typeof(m.specifications->'panel_config_catalog') = 'object'
+				THEN m.specifications->'panel_config_catalog' ELSE '{}'::jsonb END) entry
+			WHERE entry.value IN ('readback', 'panel_only', 'panel_action', 'parallel_only')
+			  AND NOT EXISTS (SELECT 1 FROM device_model_commands cmd
+				WHERE cmd.model_id = m.id AND cmd.command_code = entry.key AND cmd.is_enabled)
+		) c ON true
+		JOIN device_config_schema s ON c.command_code = s.param_key
+		LEFT JOIN device_model_config_options o ON o.model_id = m.id AND o.param_key = s.param_key
+		WHERE d.sn = $1 AND d.deleted_at IS NULL
+		ORDER BY s.group_code, s.sort_order, s.param_key`, sn, includeCatalog)
 	if err != nil {
 		response.Error(c, 500, "query config schema failed")
 		return
@@ -152,6 +173,7 @@ func (h *DeviceHandler) GetConfigSchema(c *gin.Context) {
 		SortOrder        int             `json:"sort_order"`
 		Visibility       json.RawMessage `json:"visibility"`
 		Validation       json.RawMessage `json:"validation"`
+		CatalogAccess    string          `json:"catalog_access,omitempty"`
 	}
 	items := make([]schemaItem, 0)
 	for rows.Next() {
@@ -159,11 +181,15 @@ func (h *DeviceHandler) GetConfigSchema(c *gin.Context) {
 		if err := rows.Scan(&it.ParamKey, &it.GroupCode, &it.SubGroup, &it.ControlType,
 			&it.Scale, &it.Unit, &it.Min, &it.Max, &it.EnumMap,
 			&it.Step, &it.PermissionCode, &it.ConfirmationMode,
-			&it.DisplayNameKey, &it.SortOrder, &it.Visibility, &it.Validation); err != nil {
+			&it.DisplayNameKey, &it.SortOrder, &it.Visibility, &it.Validation, &it.CatalogAccess); err != nil {
 			response.Error(c, 500, "scan config schema failed")
 			return
 		}
 		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		response.Error(c, 500, "query config schema failed")
+		return
 	}
 	response.Success(c, items)
 }

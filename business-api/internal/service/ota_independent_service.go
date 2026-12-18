@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
+	"time"
 
+	"inv-api-server/internal/config"
 	"inv-api-server/internal/model"
+	"inv-api-server/internal/otarelease"
 	"inv-api-server/internal/repository"
 	"inv-api-server/pkg/logger"
 
@@ -79,7 +83,25 @@ func (s *OTAService) GetPublishedFirmwareResources(ctx context.Context, sn, targ
 
 // PublishFirmware 发布固件（含范围/灰度/回退目标）
 func (s *OTAService) PublishFirmware(ctx context.Context, id int64, actorID int64, opts model.FirmwarePublishOptions) error {
-	return s.repo.PublishFirmware(ctx, id, actorID, opts)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return s.repo.PublishWithSigner(ctx, id, actorID, opts, s.signPanel)
+}
+
+func (s *OTAService) signPanel(ctx context.Context, f *model.Firmware) (string, error) {
+	if !strings.HasPrefix(f.FileURL, "/firmware/") {
+		return "", otarelease.ErrImage
+	}
+	req := otarelease.Request{Filename: strings.TrimPrefix(f.FileURL, "/firmware/"),
+		Manifest: otarelease.Manifest{Target: f.TargetChip, Version: f.Version, Size: f.FileSize,
+			SHA256: f.FileSHA256, SecurityVersion: f.SecurityVersion}}
+	if err := req.CheckFile(config.FirmwareDataDir(), otarelease.PublicKey()); err != nil {
+		return "", err
+	}
+	if f.ReleaseSignature != "" {
+		return f.ReleaseSignature, nil // already issued, verified again in the publication transaction
+	}
+	return otarelease.Sign(ctx, os.Getenv("OTA_SIGNER_SOCKET"), req)
 }
 
 // UpdateFirmwareRollout 发布后调整灰度
@@ -145,7 +167,7 @@ func (s *OTAService) RollbackIndependentFirmware(ctx context.Context, userID int
 	if err != nil {
 		return nil, fmt.Errorf("firmware not found: %w", err)
 	}
-	if fw.Model != device.Model {
+	if !otarelease.MatchesDevice(fw.Model, fw.TargetChip, fw.Version, device.Model) {
 		return nil, fmt.Errorf("firmware model mismatch")
 	}
 	refs, err := s.repo.CreateIndependentFirmwareTasks(ctx, userID, sn, []int64{firmwareID}, idempotencyKey, "rollback", forceReason)

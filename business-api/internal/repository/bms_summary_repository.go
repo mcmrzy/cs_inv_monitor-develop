@@ -22,7 +22,7 @@ func (r *DeviceRepository) GetRealtimeData(ctx context.Context, sn string) (map[
 	var raw []byte
 	err = r.db.QueryRow(ctx, `SELECT bms_summary FROM device_telemetry_3min
 		WHERE device_sn=$1 AND bms_summary IS NOT NULL
-		ORDER BY received_at DESC, event_time DESC LIMIT 1`, sn).Scan(&raw)
+		ORDER BY event_time DESC, received_at DESC LIMIT 1`, sn).Scan(&raw)
 	if err == pgx.ErrNoRows {
 		if cached, ok := result["bms_summary"].(map[string]interface{}); ok {
 			attachBMSSummaryMetrics(result, cached)
@@ -67,7 +67,7 @@ func (r *DeviceRepository) batchBMSSummaries(ctx context.Context, sns []string) 
 	}
 	rows, err := r.db.Query(ctx, `SELECT DISTINCT ON (device_sn) device_sn,bms_summary
 		FROM device_telemetry_3min WHERE device_sn=ANY($1) AND bms_summary IS NOT NULL
-		ORDER BY device_sn,received_at DESC,event_time DESC`, sns)
+		ORDER BY device_sn,event_time DESC,received_at DESC`, sns)
 	if err != nil {
 		return result
 	}
@@ -91,6 +91,11 @@ func (r *DeviceRepository) batchBMSSummaries(ctx context.Context, sns []string) 
 }
 
 func markBMSSummaryFreshness(summary map[string]interface{}, now time.Time) {
+	// Keep the last reported BMS link separate from the effective live-data
+	// gate. Expiry means no current evidence, not a newly disconnected BMS.
+	if _, exists := summary["reported_bms_online"]; !exists {
+		summary["reported_bms_online"] = summary["bms_online"]
+	}
 	expires, _ := summary["expires_at"].(string)
 	deadline, err := time.Parse(time.RFC3339Nano, expires)
 	if err != nil || now.After(deadline) || deadline.After(now.Add(215*time.Second)) {
@@ -98,7 +103,14 @@ func markBMSSummaryFreshness(summary map[string]interface{}, now time.Time) {
 		for _, key := range []string{"soc", "soh", "voltage", "current", "capacity_remain", "capacity_full", "capacity_design", "cycle_count", "max_cell_voltage", "min_cell_voltage", "mos_temp", "pcb_temp", "env_temp", "max_cell_temp", "min_cell_temp", "charging_voltage", "total_chg_capacity", "total_dsg_capacity", "chg_request_current", "chg_request_voltage"} {
 			summary[key] = nil
 		}
-		summary["cell_voltages"] = make([]*float64, 16)
+		count := 16
+		if summary["layout"] == float64(1) || summary["layout"] == 1 {
+			count = 0
+			for _, key := range []string{"vendor_warning", "vendor_protection", "cell_delta_mv", "charge_limit_v", "charge_limit_a", "discharge_limit_v", "discharge_limit_a", "charge_allowed", "discharge_allowed"} {
+				summary[key] = nil
+			}
+		}
+		summary["cell_voltages"] = make([]*float64, count)
 		summary["cell_temperatures"] = make([]*float64, 4)
 	}
 }

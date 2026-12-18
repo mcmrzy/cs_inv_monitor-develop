@@ -14,6 +14,11 @@ extension _DeviceControlTabSections on _DeviceControlPageState {
         children: [
           _buildOfflineWarning(),
 
+          if (!_fresh && _isOnline)
+            Text(l10n.str('control_result_stale'))
+          else if (_commandHint('set_soc_window') case final String hint)
+            Text(hint),
+
           // 备电保留 SOC
           _buildSliderCard(
             title: l10n.str('control_reserve_soc'),
@@ -46,6 +51,8 @@ extension _DeviceControlTabSections on _DeviceControlPageState {
 
           SizedBox(height: 12.h),
 
+          if (_commandHint('set_charge_limit') case final String hint)
+            Text(hint),
           // 充电速度预设
           _buildChargeSpeedCard(),
 
@@ -111,7 +118,7 @@ extension _DeviceControlTabSections on _DeviceControlPageState {
                 ),
               ),
               Text(
-                '${value.toStringAsFixed(0)}$unit',
+                _reportedSoc ? '${value.toStringAsFixed(0)}$unit' : '—',
                 style: TextStyle(
                   fontSize: 18.sp,
                   fontWeight: FontWeight.w700,
@@ -127,8 +134,10 @@ extension _DeviceControlTabSections on _DeviceControlPageState {
             max: max,
             divisions: ((max - min) ~/ 5),
             activeColor: color,
-            onChanged: _isOnline ? onChanged : null,
-            onChangeEnd: (_) => _isOnline ? onCommit() : null,
+            onChanged:
+                _reportedSoc && _canSend('set_soc_window') ? onChanged : null,
+            onChangeEnd: (_) =>
+                _reportedSoc && _canSend('set_soc_window') ? onCommit() : null,
           ),
         ],
       ),
@@ -138,6 +147,10 @@ extension _DeviceControlTabSections on _DeviceControlPageState {
   void _sendSocWindow() {
     final lowX10 = (_reserveSoc * 10).round();
     final highX10 = (_chargeTargetSoc * 10).round();
+    if (lowX10 >= highX10) {
+      _fetchControlState();
+      return;
+    }
     _sendCommand(
       'set_soc_window',
       params: {
@@ -206,9 +219,8 @@ extension _DeviceControlTabSections on _DeviceControlPageState {
                     horizontal: idx == 1 ? 8.w : 0,
                   ),
                   child: GestureDetector(
-                    onTap: _isOnline
+                    onTap: _canSend('set_charge_limit')
                         ? () {
-                            setState(() => _chargeSpeedPreset = idx);
                             _sendCommand(
                               'set_charge_limit',
                               params: {
@@ -329,367 +341,6 @@ extension _DeviceControlTabSections on _DeviceControlPageState {
         ],
       ),
     );
-  }
-
-  // ─────────────────────────────────────────────────────────────────────
-  //  Tab 3 — 能源计划
-  // ─────────────────────────────────────────────────────────────────────
-
-  Widget _buildEnergyScheduleTab() {
-    final l10n = AppLocalizations.of(context)!;
-    return StyledRefreshIndicator(
-      onRefresh: () => _fetchAllData(showLoading: false),
-      child: ListView(
-        padding: EdgeInsets.all(16.w),
-        children: [
-          _buildOfflineWarning(),
-
-          // 时间段列表
-          Container(
-            decoration: AppColor.card(context),
-            padding: EdgeInsets.symmetric(horizontal: 16.w, vertical: 12.h),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.schedule_rounded,
-                  size: 20.sp,
-                  color: AppColors.primary,
-                ),
-                SizedBox(width: 8.w),
-                Expanded(
-                  child: Text(
-                    l10n.str('control_schedule_list'),
-                    style: TextStyle(
-                      fontSize: 14.sp,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                IconButton(
-                  onPressed:
-                      _isOnline ? () => _showEnergyScheduleEditor(null) : null,
-                  icon: Icon(
-                    Icons.add_circle_outline,
-                    size: 22.sp,
-                    color: AppColors.primary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          SizedBox(height: 8.h),
-
-          if (_energySchedule.isEmpty)
-            Container(
-              decoration: AppColor.card(context),
-              padding: EdgeInsets.all(24.w),
-              child: Column(
-                children: [
-                  Icon(
-                    Icons.event_available,
-                    size: 36.sp,
-                    color: AppColor.textHint(context),
-                  ),
-                  SizedBox(height: 8.h),
-                  Text(
-                    l10n.noData,
-                    style: TextStyle(
-                      fontSize: 13.sp,
-                      color: AppColor.textHint(context),
-                    ),
-                  ),
-                ],
-              ),
-            )
-          else
-            ..._energySchedule.map(_buildEnergyScheduleItem),
-
-          SizedBox(height: 12.h),
-
-          // 临时覆盖显示
-          Container(
-            decoration: AppColor.card(context),
-            padding: EdgeInsets.symmetric(horizontal: 16.w, vertical: 16.h),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      Icons.edit_calendar,
-                      size: 20.sp,
-                      color: AppColors.warning,
-                    ),
-                    SizedBox(width: 8.w),
-                    Text(
-                      l10n.str('control_temporary_override'),
-                      style: TextStyle(
-                        fontSize: 14.sp,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
-                SizedBox(height: 8.h),
-                if (_controlOverrides.isEmpty)
-                  Text(
-                    l10n.str('control_no_override'),
-                    style: TextStyle(
-                      fontSize: 12.sp,
-                      color: AppColor.textHint(context),
-                    ),
-                  )
-                else
-                  ..._controlOverrides.map((o) {
-                    final m = o as Map<String, dynamic>;
-                    return Padding(
-                      padding: EdgeInsets.symmetric(vertical: 4.h),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text(
-                            '${m['command'] ?? '—'}',
-                            style: TextStyle(
-                              fontSize: 13.sp,
-                              color: AppColor.textSecondary(context),
-                            ),
-                          ),
-                          Text(
-                            '${m['params'] ?? ''}',
-                            style: TextStyle(
-                              fontSize: 12.sp,
-                              color: AppColor.textHint(context),
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  }),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildEnergyScheduleItem(Map<String, dynamic> slot) {
-    final l10n = AppLocalizations.of(context)!;
-    final start = slot['start_time'] ?? slot['start'] ?? '—';
-    final end = slot['end_time'] ?? slot['end'] ?? '—';
-    final mode = slot['mode'] ?? slot['action'] ?? '—';
-    final enabled = slot['enabled'] ?? true;
-
-    return Container(
-      margin: EdgeInsets.only(bottom: 8.h),
-      decoration: AppColor.card(context),
-      child: ListTile(
-        contentPadding: EdgeInsets.symmetric(horizontal: 16.w, vertical: 4.h),
-        leading: Container(
-          width: 40.w,
-          height: 40.w,
-          decoration: BoxDecoration(
-            color: (enabled ? AppColors.primary : AppColor.textHint(context))
-                .withValues(alpha: 0.1),
-            borderRadius: BorderRadius.circular(10.r),
-          ),
-          child: Icon(
-            Icons.timer_outlined,
-            size: 20.sp,
-            color: enabled ? AppColors.primary : AppColor.textHint(context),
-          ),
-        ),
-        title: Text(
-          '$start — $end',
-          style: TextStyle(
-            fontSize: 14.sp,
-            fontWeight: FontWeight.w500,
-          ),
-        ),
-        subtitle: Text(
-          l10n.str('control_mode_value', {'mode': '$mode'}),
-          style: TextStyle(
-            fontSize: 11.sp,
-            color: AppColor.textHint(context),
-          ),
-        ),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              icon: Icon(
-                Icons.edit_outlined,
-                size: 18.sp,
-                color: AppColors.primary,
-              ),
-              onPressed:
-                  _isOnline ? () => _showEnergyScheduleEditor(slot) : null,
-            ),
-            IconButton(
-              icon: Icon(
-                Icons.delete_outline,
-                size: 18.sp,
-                color: AppColors.error,
-              ),
-              onPressed: _isOnline ? () => _deleteEnergySchedule(slot) : null,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _showEnergyScheduleEditor(Map<String, dynamic>? existing) {
-    final l10n = AppLocalizations.of(context)!;
-    final isEdit = existing != null;
-
-    showDialog(
-      context: context,
-      builder: (_) => DeviceScheduleDialog(
-        title: isEdit
-            ? l10n.str('control_edit_schedule')
-            : l10n.str('control_add_schedule'),
-        initialStart: existing?['start_time'] ?? '',
-        initialEnd: existing?['end_time'] ?? '',
-        initialMode: existing?['mode'] ?? '',
-        startLabel: l10n.str('control_start_time'),
-        startHint: l10n.str('control_start_time_hint'),
-        endLabel: l10n.str('control_end_time'),
-        endHint: l10n.str('control_end_time_hint'),
-        modeLabel: l10n.str('control_mode'),
-        modeHint: l10n.str('control_mode_hint'),
-        cancelLabel: l10n.cancel,
-        saveLabel: l10n.save,
-        onSave: (start, end, mode) => _saveEnergySchedule(
-          existing,
-          start,
-          end,
-          mode,
-          isEdit,
-        ),
-      ),
-    );
-  }
-
-  Future<bool> _saveEnergySchedule(
-    Map<String, dynamic>? existing,
-    String start,
-    String end,
-    String mode,
-    bool isEdit,
-  ) async {
-    final l10n = AppLocalizations.of(context)!;
-    final dio = getIt<Dio>();
-    try {
-      var periods = _energySchedule.map(Map<String, dynamic>.from).toList();
-      final updatedPeriod = <String, dynamic>{
-        if (existing != null) ...existing,
-        'start_time': start,
-        'end_time': end,
-        'mode': mode,
-        'enabled': existing?['enabled'] ?? true,
-      };
-      if (isEdit && existing != null) {
-        periods = replaceSchedulePeriod(periods, existing, updatedPeriod);
-      } else {
-        periods.add(updatedPeriod);
-      }
-      final response = await dio.put(
-        '/devices/by-sn/${widget.deviceSN}/energy-schedule',
-        data: {
-          'timezone': _energyScheduleTimezone,
-          'enabled': _energyScheduleEnabled,
-          'periods': periods,
-        },
-        options: Options(
-          headers: {'If-Match': '$_energyScheduleRevision'},
-        ),
-      );
-      final schedule = unwrapApiResponse<Map<String, dynamic>>(
-        response.data,
-        validate: isEnergySchedulePayload,
-        expected: 'an updated schedule object',
-      );
-      if (mounted) {
-        setState(() {
-          _energySchedule = normalizeSchedulePeriods(schedule['periods']);
-          _energyScheduleRevision = (schedule['revision'] as num?)?.toInt() ??
-              _energyScheduleRevision;
-          _energyScheduleTimezone =
-              schedule['timezone'] as String? ?? _energyScheduleTimezone;
-          _energyScheduleEnabled =
-              schedule['enabled'] as bool? ?? _energyScheduleEnabled;
-        });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              isEdit
-                  ? l10n.str('control_schedule_updated')
-                  : l10n.str('control_schedule_added'),
-            ),
-            backgroundColor: AppColors.success,
-          ),
-        );
-        return true;
-      }
-      return false;
-    } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(l10n.str('control_schedule_save_failed')),
-            backgroundColor: AppColors.error,
-          ),
-        );
-      }
-      return false;
-    }
-  }
-
-  void _deleteEnergySchedule(Map<String, dynamic> slot) async {
-    final l10n = AppLocalizations.of(context)!;
-    final dio = getIt<Dio>();
-    try {
-      final periods = removeSchedulePeriod(_energySchedule, slot);
-      final response = await dio.put(
-        '/devices/by-sn/${widget.deviceSN}/energy-schedule',
-        data: {
-          'timezone': _energyScheduleTimezone,
-          'enabled': _energyScheduleEnabled,
-          'periods': periods,
-        },
-        options: Options(
-          headers: {'If-Match': '$_energyScheduleRevision'},
-        ),
-      );
-      final schedule = unwrapApiResponse<Map<String, dynamic>>(
-        response.data,
-        validate: isEnergySchedulePayload,
-        expected: 'an updated schedule object',
-      );
-      if (mounted) {
-        setState(() {
-          _energySchedule = normalizeSchedulePeriods(schedule['periods']);
-          _energyScheduleRevision = (schedule['revision'] as num?)?.toInt() ??
-              _energyScheduleRevision;
-        });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(l10n.str('control_schedule_deleted')),
-            backgroundColor: AppColors.success,
-          ),
-        );
-      }
-    } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(l10n.str('control_schedule_delete_failed')),
-            backgroundColor: AppColors.error,
-          ),
-        );
-      }
-    }
   }
 
   // ─────────────────────────────────────────────────────────────────────
@@ -848,14 +499,22 @@ extension _DeviceControlTabSections on _DeviceControlPageState {
           ),
           SizedBox(height: 8.h),
           _buildInfoRow(
-              l10n.str('control_firmware_arm'), fwVersionLabel(fwArm),),
+            l10n.str('control_firmware_arm'),
+            fwVersionLabel(fwArm),
+          ),
           _buildInfoRow(
-              l10n.str('control_firmware_esp'), fwVersionLabel(fwEsp),),
+            l10n.str('control_firmware_esp'),
+            fwVersionLabel(fwEsp),
+          ),
           _buildInfoRow(
-              l10n.str('control_hardware_version'), fwVersionLabel(hwVersion),),
+            l10n.str('control_hardware_version'),
+            fwVersionLabel(hwVersion),
+          ),
           if (bootloaderVersion != null && bootloaderVersion.isNotEmpty)
             _buildInfoRow(
-                l10n.str('control_bootloader_version'), bootloaderVersion,),
+              l10n.str('control_bootloader_version'),
+              bootloaderVersion,
+            ),
         ],
       ),
     );
@@ -1085,8 +744,9 @@ extension _DeviceControlTabSections on _DeviceControlPageState {
           else
             ..._commandHistory.take(10).map((cmd) {
               final m = cmd as Map<String, dynamic>;
-              final status = m['status'] as String? ?? '—';
-              final command = m['command'] as String? ?? '—';
+              final status = deviceCommandStatus(m);
+              final command =
+                  (m['command_name'] ?? m['command'] ?? '—').toString();
               final time = m['created_at'] ?? m['timestamp'] ?? '';
               return _buildCommandHistoryItem(command, status, '$time');
             }),
@@ -1102,14 +762,20 @@ extension _DeviceControlTabSections on _DeviceControlPageState {
   ) {
     Color statusColor;
     switch (status) {
-      case 'success':
+      case 'applied':
       case 'completed':
         statusColor = AppColors.success;
         break;
       case 'failed':
-      case 'timeout':
+      case 'rejected':
       case 'cancelled':
         statusColor = AppColors.error;
+        break;
+      case 'expired':
+      case 'timeout':
+      case 'unconfirmed':
+      case 'submitted':
+        statusColor = AppColors.warning;
         break;
       case 'acknowledged':
       case 'executing':
@@ -1162,12 +828,15 @@ extension _DeviceControlTabSections on _DeviceControlPageState {
               ],
             ),
           ),
-          Text(
-            status,
-            style: TextStyle(
-              fontSize: 11.sp,
-              color: statusColor,
-              fontWeight: FontWeight.w600,
+          Flexible(
+            child: Text(
+              AppLocalizations.of(context)!
+                  .str(deviceCommandStatusLabel(status)),
+              style: TextStyle(
+                fontSize: 11.sp,
+                color: statusColor,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         ],
@@ -1198,163 +867,12 @@ extension _DeviceControlTabSections on _DeviceControlPageState {
             child: Text(l10n.cancel),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(minimumSize: const Size(144, 52)),
             onPressed: () {
               Navigator.pop(ctx);
               onConfirm();
             },
             child: Text(l10n.confirm),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-typedef SaveDeviceSchedule = FutureOr<bool> Function(
-  String start,
-  String end,
-  String mode,
-);
-
-/// Owns the schedule editor's input and submission state for the dialog route.
-class DeviceScheduleDialog extends StatefulWidget {
-  const DeviceScheduleDialog({
-    super.key,
-    required this.title,
-    required this.initialStart,
-    required this.initialEnd,
-    required this.initialMode,
-    required this.startLabel,
-    required this.startHint,
-    required this.endLabel,
-    required this.endHint,
-    required this.modeLabel,
-    required this.modeHint,
-    required this.cancelLabel,
-    required this.saveLabel,
-    required this.onSave,
-  });
-
-  final String title;
-  final String initialStart;
-  final String initialEnd;
-  final String initialMode;
-  final String startLabel;
-  final String startHint;
-  final String endLabel;
-  final String endHint;
-  final String modeLabel;
-  final String modeHint;
-  final String cancelLabel;
-  final String saveLabel;
-  final SaveDeviceSchedule onSave;
-
-  @override
-  State<DeviceScheduleDialog> createState() => _DeviceScheduleDialogState();
-}
-
-class _DeviceScheduleDialogState extends State<DeviceScheduleDialog> {
-  late final TextEditingController _startController;
-  late final TextEditingController _endController;
-  late final TextEditingController _modeController;
-  bool _isSubmitting = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _startController = TextEditingController(text: widget.initialStart);
-    _endController = TextEditingController(text: widget.initialEnd);
-    _modeController = TextEditingController(text: widget.initialMode);
-  }
-
-  @override
-  void dispose() {
-    _startController.dispose();
-    _endController.dispose();
-    _modeController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _save() async {
-    if (_isSubmitting) return;
-    setState(() => _isSubmitting = true);
-    try {
-      final saved = await Future<bool>.sync(
-        () => widget.onSave(
-          _startController.text,
-          _endController.text,
-          _modeController.text,
-        ),
-      );
-      if (!mounted) return;
-      if (saved) {
-        Navigator.pop(context);
-      } else {
-        setState(() => _isSubmitting = false);
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() => _isSubmitting = false);
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return PopScope(
-      canPop: !_isSubmitting,
-      child: AlertDialog(
-        title: Text(
-          widget.title,
-          style: TextStyle(
-            fontSize: 16.sp,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16.r),
-        ),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: _startController,
-                enabled: !_isSubmitting,
-                decoration: InputDecoration(
-                  labelText: widget.startLabel,
-                  hintText: widget.startHint,
-                ),
-              ),
-              SizedBox(height: 12.h),
-              TextField(
-                controller: _endController,
-                enabled: !_isSubmitting,
-                decoration: InputDecoration(
-                  labelText: widget.endLabel,
-                  hintText: widget.endHint,
-                ),
-              ),
-              SizedBox(height: 12.h),
-              TextField(
-                controller: _modeController,
-                enabled: !_isSubmitting,
-                decoration: InputDecoration(
-                  labelText: widget.modeLabel,
-                  hintText: widget.modeHint,
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: _isSubmitting ? null : () => Navigator.pop(context),
-            child: Text(widget.cancelLabel),
-          ),
-          FilledButton(
-            onPressed: _isSubmitting ? null : _save,
-            child: Text(widget.saveLabel),
           ),
         ],
       ),

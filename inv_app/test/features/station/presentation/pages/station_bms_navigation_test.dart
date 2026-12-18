@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:dio/dio.dart';
@@ -11,15 +12,20 @@ import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:inv_app/core/services/connection_mode_service.dart';
+import 'package:inv_app/core/entities/inverter_data.dart';
 import 'package:inv_app/core/services/network_status_service.dart';
 import 'package:inv_app/core/services/realtime_data_service.dart';
 import 'package:inv_app/core/services/service_locator.dart';
+import 'package:inv_app/core/theme/app_theme.dart';
+import 'package:inv_app/core/widgets/styled_refresh_indicator.dart';
 import 'package:inv_app/features/device/presentation/bloc/device_bloc.dart';
 import 'package:inv_app/features/device/presentation/pages/device_realtime_page.dart';
 import 'package:inv_app/features/device/presentation/pages/device_storage_page.dart';
 import 'package:inv_app/features/station/presentation/bloc/station_bloc.dart';
 import 'package:inv_app/features/station/presentation/pages/home_page.dart';
 import 'package:inv_app/features/station/presentation/pages/station_detail_page.dart';
+import 'package:inv_app/features/station/data/datasources/station_remote_data_source.dart';
+import 'package:inv_app/features/station/data/repositories/station_repository_impl.dart';
 import 'package:inv_app/l10n/app_localizations.dart';
 import 'package:mocktail/mocktail.dart';
 
@@ -35,6 +41,7 @@ void main() {
   late MockDeviceBloc deviceBloc;
   late MockRealtimeDataService realtimeService;
   late MockConnectionModeService mode;
+  late StreamController<InverterRealtime> realtimeUpdates;
   late Map<String, dynamic> payload;
   final boundary = GlobalKey();
   final station = <String, dynamic>{
@@ -121,6 +128,7 @@ void main() {
     stationBloc = MockStationBloc();
     deviceBloc = MockDeviceBloc();
     realtimeService = MockRealtimeDataService();
+    realtimeUpdates = StreamController<InverterRealtime>.broadcast();
     mode = MockConnectionModeService();
     final network = MockNetworkStatusService();
     when(() => stationBloc.state).thenReturn(StationDetailLoaded(
@@ -129,7 +137,8 @@ void main() {
     when(() => deviceBloc.state).thenReturn(DeviceInitial());
     when(() => deviceBloc.stream).thenAnswer((_) => const Stream.empty());
     when(() => realtimeService.getLatestData(any())).thenReturn(null);
-    when(() => realtimeService.realtimeDataStream).thenAnswer((_) => const Stream.empty());
+    when(() => realtimeService.realtimeDataStream).thenAnswer((_) => realtimeUpdates.stream);
+    when(() => realtimeService.refresh(any())).thenAnswer((_) async {});
     when(() => realtimeService.statusStream).thenAnswer((_) => const Stream.empty());
     when(() => realtimeService.alarmStream).thenAnswer((_) => const Stream.empty());
     when(() => mode.isLocal).thenReturn(false);
@@ -150,11 +159,141 @@ void main() {
     getIt.registerSingleton<ConnectionModeService>(mode);
     getIt.registerSingleton<NetworkStatusService>(network);
   });
-  tearDown(() async => getIt.reset());
+  tearDown(() async {
+    await realtimeUpdates.close();
+    await getIt.reset();
+  });
+
+  testWidgets('all-device energy diagram displays realtime values when station totals are zero', (tester) async {
+    final dio = Dio()..interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
+      handler.resolve(Response(requestOptions: options, statusCode: 200,
+        data: {'code': 0, 'data': options.path == '/stations/7'
+          ? {'station': {...station, 'pv_power': 0.0, 'load_power': 0.0, 'batt_power': 0.0},
+              'devices': [device('A')],}
+          : {'online': true, 'data_time': DateTime.now().toUtc().toIso8601String(),
+              'realtime': {'pv': {'pv_total_power': 2400}, 'ac': {'output_power': 1600, 'ac_input_power': 500},
+                'bat': {'battery_charge_power': 1300, 'battery_soc': 78},},},},),);
+    },),);
+    final result = await tester.runAsync(() => StationRepositoryImpl(StationRemoteDataSource(dio)).getDetail(7));
+    final data = result!.getOrElse((_) => throw StateError('detail failed'));
+    when(() => stationBloc.state).thenReturn(StationDetailLoaded(stationId: 7,
+      station: data['station'], devices: data['devices'] as List,),);
+    await pump(tester, const StationDetailPage(stationId: 7));
+    expect(find.text('2400'), findsNWidgets(2));
+    expect(find.text('1600'), findsOneWidget);
+    expect(find.text('1300'), findsOneWidget);
+    expect(find.text('500'), findsOneWidget);
+    final painter = tester.widgetList<CustomPaint>(find.byType(CustomPaint)).map((w) => w.painter)
+        .firstWhere((p) => p.runtimeType.toString() == '_EnergyFlowPainter') as dynamic;
+    expect(painter.flows as List<FlowEdge>, isNotEmpty);
+    await capture(tester, 'energy_realtime_recovered');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('first load failure offers retry instead of an endless skeleton', (tester) async {
+    when(() => stationBloc.state).thenReturn(const StationError(message: 'Server error: 500'));
+    await pump(tester, const StationDetailPage(stationId: 7));
+    expect(find.byKey(const ValueKey('station-detail-retry')), findsOneWidget);
+    await capture(tester, 'energy_load_error');
+    await tester.tap(find.byKey(const ValueKey('station-detail-retry')));
+    verify(() => stationBloc.add(any(that: isA<StationDetailRequested>()))).called(2);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('station shows the original gradient paths when power starts flowing', (tester) async {
+    final states = StreamController<StationState>.broadcast();
+    addTearDown(states.close);
+    when(() => stationBloc.stream).thenAnswer((_) => states.stream);
+    await pump(tester, const StationDetailPage(stationId: 7));
+    final node = find.byKey(const ValueKey('station-energy-pv'));
+    expect(node, findsOneWidget);
+    states.add(StationDetailLoaded(stationId: 7, station: {
+      ...station, 'pv_power': 2400.0, 'load_power': 1600.0,
+      'batt_power': 1300.0, 'batt_soc': 78.0,
+      'grid_power': 500.0, 'grid_updated_at': DateTime.now().toUtc().toIso8601String(),
+    }, devices: [device('A'), device('B')],),);
+    await tester.pump();
+    final painter = tester.widgetList<CustomPaint>(find.byType(CustomPaint))
+        .map((w) => w.painter)
+        .firstWhere((p) => p.runtimeType.toString() == '_EnergyFlowPainter') as dynamic;
+    final flows = painter.flows as List<FlowEdge>;
+    expect(flows.any((flow) =>
+        flow.from == NodePosition.top && flow.to == NodePosition.bottom &&
+        flow.fromColor == AppColors.orange && flow.toColor == AppColors.blue,
+    ), isTrue,);
+    expect(flows.any((flow) =>
+        flow.from == NodePosition.top && flow.to == NodePosition.left &&
+        flow.fromColor == AppColors.orange &&
+        flow.toColor == AppColors.successLight,
+    ), isTrue,);
+    await capture(tester, 'energy_restored');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('restored energy diagram puts signed grid power in the right-hand node', (tester) async {
+    for (final power in [1000.0, -600.0, 0.0]) {
+      final snapshot = {...station, 'grid_power': power, 'batt_power': 1100.0,
+        'grid_updated_at': DateTime.now().toUtc().toIso8601String(),};
+      when(() => stationBloc.state).thenReturn(StationDetailLoaded(
+        stationId: 7, station: snapshot, devices: [device('A')],),);
+      await pump(tester, const StationDetailPage(stationId: 7));
+      final grid = find.byKey(const ValueKey('station-energy-grid-reading'));
+      final battery = find.byKey(const ValueKey('station-energy-battery'));
+      final label = power > 0 ? 'Grid Input' : power < 0 ? 'Grid Output' : 'Grid';
+      expect(tester.getCenter(grid).dx, greaterThan(tester.getCenter(battery).dx));
+      expect(tester.getCenter(grid).dy, tester.getCenter(battery).dy);
+      expect(find.descendant(of: grid, matching: find.text(label)), findsOneWidget);
+      expect(
+        find.descendant(
+          of: grid,
+          matching: find.text(power.abs().toStringAsFixed(0)),
+        ),
+        findsOneWidget,
+      );
+      final painter = tester.widgetList<CustomPaint>(find.byType(CustomPaint))
+          .map((widget) => widget.painter)
+          .firstWhere((painter) => painter.runtimeType.toString() == '_EnergyFlowPainter') as dynamic;
+      final flows = painter.flows as List<FlowEdge>;
+      expect(flows.any((flow) => flow.from.name == 'right'), power > 0);
+      expect(flows.any((flow) => flow.to.name == 'right'), power < 0);
+      await capture(tester, power > 0 ? 'grid_import' : power < 0 ? 'grid_export' : 'grid_zero');
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
 
   testWidgets('station energy metrics fit 320px at large system text scale', (tester) async {
     await pump(tester, const StationDetailPage(stationId: 7), width: 320, scale: 1.8);
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('energy diagram fits small screens in both themes with large text', (tester) async {
+    when(() => stationBloc.state).thenReturn(StationDetailLoaded(
+      stationId: 7, station: {...station, 'pv_power': 2400.0,
+        'load_power': 1600.0, 'batt_power': -600.0, 'batt_soc': 78.0,
+        'grid_power': -800.0, 'grid_updated_at': DateTime.now().toUtc().toIso8601String(),},
+      devices: [device('A')],),);
+    for (final dark in [false, true]) {
+      await pump(tester, const StationDetailPage(stationId: 7),
+          width: 320, scale: 1.8, dark: dark,);
+      await capture(tester, dark ? 'energy_320_dark' : 'energy_320_light');
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
+
+  testWidgets('grid sample clears when it expires without a new response', (tester) async {
+    when(() => stationBloc.state).thenReturn(StationDetailLoaded(
+      stationId: 7, station: {...station, 'grid_power': 800.0,
+        'grid_updated_at': DateTime.now().toUtc().toIso8601String(),},
+      devices: [device('A')],),);
+    await pump(tester, const StationDetailPage(stationId: 7));
+    final grid = find.byKey(const ValueKey('station-energy-grid-reading'));
+    Finder reading(String value) => find.descendant(of: grid, matching: find.text(value));
+    expect(reading('800'), findsOneWidget);
+    await tester.pump(const Duration(minutes: 5, seconds: 1));
+    expect(reading('800'), findsNothing);
+    expect(reading('—'), findsOneWidget);
+    await capture(tester, 'grid_expired');
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -189,6 +328,151 @@ void main() {
     await tester.pump(const Duration(milliseconds: 600));
     expect(tester.widget<DeviceStoragePage>(find.byType(DeviceStoragePage)).sn, 'B');
     expect(find.byKey(const ValueKey('storage-choice-A')), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('selected inverter energy flow uses measured battery power when current is unavailable', (tester) async {
+    when(() => stationBloc.state).thenReturn(StationDetailLoaded(
+      stationId: 7, station: station, devices: [device('A', hasBattery: false), device('B', hasBattery: false)],
+    ),);
+    when(() => realtimeService.getLatestData('A')).thenReturn(
+      InverterRealtime.fromJson({
+        'device_sn': 'A',
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+        'bat': {'data': {'battery_soc': 63, 'battery_voltage': 51.2,
+          'battery_current': null, 'battery_charge_power': 600,
+          'battery_discharge_power': 0,},},
+      }),
+    );
+    await pump(tester, const StationDetailPage(stationId: 7));
+    await tester.tap(find.text('All').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.tap(find.text('A').last);
+    await tester.pump(const Duration(milliseconds: 600));
+    final batteryNode = find.byKey(const ValueKey('station-energy-battery'));
+    expect(find.descendant(of: batteryNode, matching: find.text('600')), findsOneWidget);
+    expect(find.descendant(of: batteryNode, matching: find.text('63%')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('station listens for selected power changes and stops its refresh on disposal', (tester) async {
+    when(() => stationBloc.state).thenReturn(StationDetailLoaded(
+      stationId: 7, station: station, devices: [device('A', hasBattery: false), device('B', hasBattery: false)],
+    ),);
+    InverterRealtime reading(double power) => InverterRealtime.fromJson({
+      'device_sn': 'A', 'updated_at': DateTime.now().toUtc().toIso8601String(),
+      'bat': {'data': {'battery_soc': 63,
+        'battery_voltage': 51.2, 'battery_power': power,},},
+    });
+    var latest = reading(600);
+    when(() => realtimeService.getLatestData('A')).thenAnswer((_) => latest);
+    await pump(tester, const StationDetailPage(stationId: 7));
+    await tester.tap(find.text('All').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.tap(find.text('A').last);
+    await tester.pump(const Duration(milliseconds: 600));
+    latest = reading(725);
+    realtimeUpdates.add(latest);
+    await tester.pump();
+    final batteryNode = find.byKey(const ValueKey('station-energy-battery'));
+    expect(find.descendant(of: batteryNode, matching: find.text('725')), findsOneWidget);
+    verify(() => realtimeService.refresh('A')).called(1);
+    await tester.pump(const Duration(seconds: 61));
+    verify(() => realtimeService.refresh('A')).called(1);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 61));
+    verifyNever(() => realtimeService.refresh('A'));
+  });
+
+  testWidgets('station aggregate refreshes from server once per cycle without event request floods', (tester) async {
+    await pump(tester, const StationDetailPage(stationId: 7));
+    verify(() => stationBloc.add(any(that: isA<StationDetailRequested>()))).called(1);
+    realtimeUpdates.add(const InverterRealtime(deviceSN: 'OTHER'));
+    await tester.pump();
+    verifyNever(() => stationBloc.add(any(that: isA<StationDetailRequested>())));
+    realtimeUpdates.add(const InverterRealtime(deviceSN: 'A'));
+    await tester.pump();
+    verifyNever(() => stationBloc.add(any(that: isA<StationDetailRequested>())));
+    await tester.pump(const Duration(seconds: 61));
+    verify(() => stationBloc.add(any(that: isA<StationDetailRequested>()))).called(1);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  for (final stale in [false, true]) {
+    testWidgets('selected battery is unavailable when ${stale ? 'legacy telemetry expires' : 'its gateway is offline despite another online inverter'}', (tester) async {
+      when(() => stationBloc.state).thenReturn(StationDetailLoaded(
+        stationId: 7, station: station, devices: [
+          {...device('A', hasBattery: false), 'status': stale ? 1 : 0},
+          device('B', hasBattery: false),
+        ],
+      ),);
+      when(() => realtimeService.getLatestData('A')).thenReturn(InverterRealtime.fromJson({
+        'device_sn': 'A',
+        'updated_at': DateTime.now().toUtc().subtract(Duration(minutes: stale ? 6 : 0)).toIso8601String(),
+        'battery_soc': 63, 'battery_power': 600,
+      },),);
+      await pump(tester, const StationDetailPage(stationId: 7));
+      await tester.tap(find.text('All').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.tap(find.text('A').last);
+      await tester.pump(const Duration(milliseconds: 600));
+      final batteryNode = find.byKey(const ValueKey('station-energy-battery'));
+      expect(find.descendant(of: batteryNode, matching: find.text('—')), findsOneWidget);
+      expect(find.descendant(of: batteryNode, matching: find.textContaining('%')), findsNothing);
+      expect(find.descendant(of: batteryNode, matching: find.text('0')), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  for (final summary in [false, true]) {
+    testWidgets('selected ${summary ? 'CMD08' : 'legacy'} battery expires without a new response or stream event', (tester) async {
+      final snapshot = battery();
+      when(() => stationBloc.state).thenReturn(StationDetailLoaded(
+        stationId: 7, station: station, devices: [
+          device('A', hasBattery: false), device('B', hasBattery: false),
+        ],
+      ),);
+      when(() => realtimeService.getLatestData('A')).thenReturn(InverterRealtime.fromJson({
+        'device_sn': 'A',
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+        if (summary) 'bms_summary': {...snapshot, 'voltage': 50, 'current': -12, 'soc': 63}
+        else ...{'battery_soc': 63, 'battery_power': -600},
+      },),);
+      await pump(tester, const StationDetailPage(stationId: 7));
+      await tester.tap(find.text('All').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.tap(find.text('A').last);
+      await tester.pump(const Duration(milliseconds: 600));
+      final batteryNode = find.byKey(const ValueKey('station-energy-battery'));
+      expect(find.descendant(of: batteryNode, matching: find.text('600')), findsOneWidget);
+      final flowPaint = find.byWidgetPredicate((w) => w is CustomPaint && w.painter.runtimeType.toString() == '_EnergyFlowPainter');
+      expect(((tester.widget<CustomPaint>(flowPaint).painter as dynamic).flows as List<FlowEdge>), isNotEmpty);
+      // Polling returns no changed sample; only the expiry transition can
+      // invalidate the values captured by the energy-flow AnimatedBuilder.
+      await tester.pump(Duration(seconds: summary ? 211 : 301));
+      expect(find.descendant(of: batteryNode, matching: find.text('—')), findsOneWidget);
+      expect(find.descendant(of: batteryNode, matching: find.textContaining('%')), findsNothing);
+      expect(((tester.widget<CustomPaint>(flowPaint).painter as dynamic).flows as List<FlowEdge>), isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('overview pull to refresh requests the selected battery source', (tester) async {
+    await pump(tester, const StationDetailPage(stationId: 7));
+    await tester.tap(find.text('All').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.tap(find.text('A').last);
+    await tester.pump(const Duration(milliseconds: 600));
+    verify(() => realtimeService.refresh('A')).called(1);
+    await tester.widget<StyledRefreshIndicator>(find.byType(StyledRefreshIndicator).first).onRefresh();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    verify(() => realtimeService.refresh('A')).called(1);
     await tester.pumpWidget(const SizedBox());
   });
 

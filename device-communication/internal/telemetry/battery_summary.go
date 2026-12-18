@@ -15,11 +15,11 @@ type BatterySummaryEnvelope struct {
 	AgeMS  *uint32           `json:"age_ms"`
 }
 
-// DecodeBatterySummary follows the packed 100-byte BattSumDef CMD08 layout.
-// Units follow the 2026-10-08 CMD08 layout table. Raw fields remain additive.
+// DecodeBatterySummary validates the common 100-byte envelope before decoding
+// either the 2026-10-08 CMD08 layout (0) or the panel protocol layout (1).
 func DecodeBatterySummary(e *BatterySummaryEnvelope, receivedAt time.Time) (map[string]any, error) {
-	if e.Layout == nil || *e.Layout != 0 || e.AgeMS == nil || len(e.Bytes) != 100 {
-		return nil, fmt.Errorf("expected layout 0, age_ms and 100 bytes")
+	if e == nil || e.Layout == nil || *e.Layout > 1 || e.AgeMS == nil || len(e.Bytes) != 100 {
+		return nil, fmt.Errorf("expected layout 0 or 1, age_ms and 100 bytes")
 	}
 	b := make([]byte, 100)
 	rawBytes := make([]int, 100)
@@ -30,6 +30,9 @@ func DecodeBatterySummary(e *BatterySummaryEnvelope, receivedAt time.Time) (map[
 		}
 		b[i] = n
 		rawBytes[i] = int(n)
+	}
+	if *e.Layout == 1 {
+		return decodePanelBattery(b, rawBytes, *e.AgeMS, receivedAt)
 	}
 	u16 := func(off int) uint16 { return binary.LittleEndian.Uint16(b[off:]) }
 	s16 := func(off int) int16 { return int16(u16(off)) }

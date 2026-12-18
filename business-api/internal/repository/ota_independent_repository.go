@@ -22,6 +22,7 @@ var ErrDeviceNotFound = errors.New("device not found")
 
 // ErrFirmwareNotPublished 固件未发布
 var ErrFirmwareNotPublished = errors.New("firmware not published")
+var ErrInvalidRollbackTarget = errors.New("回退目标必须是已全量发布且与当前版本不同的固件")
 
 // ErrDuplicateTarget 同一模块指定了多个固件
 var ErrDuplicateTarget = errors.New("duplicate firmware target")
@@ -224,6 +225,9 @@ func (r *OTARepository) CreateIndependentFirmwareTasks(ctx context.Context, user
 		if err != nil {
 			return nil, fmt.Errorf("firmware %d not found", fid)
 		}
+		if operation == "rollback" && !stableRollbackFirmware(&f) {
+			return nil, ErrInvalidRollbackTarget
+		}
 		if f.ReleaseStatus != model.FirmwareReleasePublished {
 			return nil, ErrFirmwareNotPublished
 		}
@@ -246,7 +250,10 @@ func (r *OTARepository) CreateIndependentFirmwareTasks(ctx context.Context, user
 		case "bms":
 			old = device.FirmwareBMS
 		}
-		infos = append(infos, fwInfo{id: f.ID, model: f.Model, version: f.Version, target: target, oldVer: old})
+		if operation == "rollback" && strings.TrimSpace(old) == strings.TrimSpace(f.Version) {
+			return nil, ErrInvalidRollbackTarget
+		}
+		infos = append(infos, fwInfo{id: f.ID, model: device.Model, version: f.Version, target: target, oldVer: old})
 	}
 
 	// ESP 最后
@@ -432,8 +439,9 @@ func (r *OTARepository) ListUpgradeHistoryFiltered(ctx context.Context, f model.
 		       du.started_at, du.completed_at, du.created_at, du.updated_at,
 		       COALESCE(du.task_id,0), COALESCE(f.changelog,''),
 		       COALESCE((SELECT f2.id FROM firmware_versions f2
-		          WHERE f2.model=d.model AND f2.target_chip=du.target_chip
+		          WHERE `+firmwareModelSQL("f2", "d.model")+` AND f2.target_chip=du.target_chip
 		            AND f2.version=du.old_version AND f2.release_status='published' AND f2.status=1
+		            AND COALESCE(f2.rollout_type,'all')='all' AND COALESCE(f2.rollout_percent,100)=100
 		          ORDER BY f2.id DESC LIMIT 1),0), COALESCE(du.hardware_version,'')
 		FROM device_upgrades du
 		LEFT JOIN firmware_versions f ON f.id=du.firmware_id

@@ -46,7 +46,5 @@ BmsSummary? deviceBattery(Map<String, dynamic> device) {
   final summary = BmsSummary.fromJson(
       Map<String, dynamic>.from(raw['data'] is Map ? raw['data'] as Map : raw),);
   // A mere CMD08 placeholder is not evidence of an installed battery.
-  return summary.layout == 0 && (summary.batteryCount ?? 0) > 0
-      ? summary
-      : null;
+  return summary.installed ? summary : null;
 }

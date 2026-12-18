@@ -6,252 +6,365 @@ import 'package:go_router/go_router.dart';
 import 'package:inv_app/core/theme/app_theme.dart';
 import 'package:inv_app/core/theme/csergy_assets.dart';
 import 'package:inv_app/core/services/service_locator.dart';
-import 'package:inv_app/core/entities/device_model_field.dart';
+import 'package:inv_app/core/utils/realtime_payload.dart';
+import 'package:inv_app/features/device/presentation/widgets/device_connection_card.dart';
 import 'package:inv_app/core/utils/api_response.dart';
 import 'package:inv_app/core/utils/energy_schedule.dart';
+import 'package:inv_app/core/utils/device_command_state.dart';
+import 'package:inv_app/features/device/domain/services/device_command_receipt.dart';
+import 'package:inv_app/core/utils/timezone_utils.dart';
 import 'package:inv_app/core/widgets/app_toast.dart';
 import 'package:inv_app/core/widgets/skeleton_widgets.dart';
 import 'package:inv_app/core/widgets/styled_refresh_indicator.dart';
 import 'package:inv_app/core/widgets/xiaoshuo_state_panel.dart';
 
 import 'package:inv_app/l10n/app_localizations.dart';
+import 'package:inv_app/features/device/presentation/widgets/device_power_buttons.dart';
+import 'package:uuid/uuid.dart';
 
 part 'device_control_sections.dart';
+part 'device_energy_plan.dart';
 
-/// 从嵌套或扁平的 realtime 数据中提取值
-/// V2 数据嵌套在分组下（ac.output_power, bat.battery_soc 等），
-/// V1 数据是扁平的（ac_power, battery_soc 等）
-dynamic _rtPick(
-    Map<String, dynamic> rt, String flatKey, String group, String nestedKey,) {
-  // 先尝试嵌套路径：rt[group][nestedKey]
-  final groupData = rt[group];
-  if (groupData is Map<String, dynamic>) {
-    final v = groupData[nestedKey];
-    if (v != null) return v;
-  }
-  // 回退扁平路径：rt[flatKey]
-  return rt[flatKey];
-}
-
-double _rtPickNum(
-    Map<String, dynamic> rt, String flatKey, String group, String nestedKey,
-    [double fallback = 0,]) {
-  return (_rtPick(rt, flatKey, group, nestedKey) as num?)?.toDouble() ??
-      fallback;
+double? _watts(Object? value) {
+  final watts = value is num ? value.toDouble() : double.tryParse('$value');
+  return watts != null && watts.isFinite ? watts : null;
 }
 
 class DeviceControlPage extends StatefulWidget {
   final String deviceSN;
 
-  const DeviceControlPage({super.key, required this.deviceSN});
+  const DeviceControlPage({
+    super.key,
+    required this.deviceSN,
+    this.showEnergyPlan = false,
+  });
+
+  final bool showEnergyPlan;
 
   @override
   State<DeviceControlPage> createState() => _DeviceControlPageState();
 }
 
 class _DeviceControlPageState extends State<DeviceControlPage>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late TabController _tabController;
 
   // Shared state
   bool _loading = true;
   int _failedSectionCount = 0;
+  bool _allFailed = false;
+  bool _foreground = true;
+  bool _refreshing = false;
+  bool _pendingRefresh = false;
+  int _activeTab = 0;
+  DateTime? _capabilitiesFetched;
+  String? _capabilitiesVersion;
+  DateTime? _sampleTime;
+  String? _diagnosticState;
+  bool _reportedSoc = false;
+
+  bool get _visible =>
+      mounted && _foreground && (ModalRoute.of(context)?.isCurrent ?? true);
+  bool get _fresh {
+    final sampled = _sampleTime;
+    final age = sampled == null ? null : DateTime.now().difference(sampled);
+    return _isOnline &&
+        _powerSampleAvailable &&
+        age != null &&
+        age >= const Duration(minutes: -1) &&
+        age <= const Duration(minutes: 5) &&
+        !const {'offline', 'stale', 'inverter_fault'}
+            .contains(_diagnosticState);
+  }
+
   bool _isOnline = false;
+  bool _powerSampleAvailable = false;
+  bool _commandBusy = false;
+  bool _muteEnabled = false;
   Timer? _pollTimer;
   Timer? _refreshTimer;
   int _pollGeneration = 0;
+  Set<String> _allowedCommands = {};
+  Map<String, String> _disabledReasons = {};
+
+  String? _commandHint(String command) {
+    final l10n = AppLocalizations.of(context)!;
+    return switch (_disabledReasons[command]) {
+      'permission_denied' => l10n.str('err_permission_denied'),
+      'offline' => l10n.deviceOfflineWarning,
+      'stale_telemetry' => l10n.str('control_result_stale'),
+      'protocol_unsupported' => l10n.str('control_protocol_unsupported'),
+      'firmware_too_old' => l10n.str('control_firmware_too_old'),
+      'model_mismatch' => l10n.str('control_model_mismatch'),
+      'disabled' => l10n.str('control_action_disabled'),
+      _ => null,
+    };
+  }
+
   Map<String, int> _riskLevels = {};
-
-  // Tab1 — 运行
   Map<String, dynamic> _realtimeData = {};
-  bool _acOutputOn = false;
-  bool _muteEnabled = false;
-
-  // Tab2 — 电池保护
-  double _reserveSoc = 20; // low_x10 / 10
-  double _chargeTargetSoc = 100; // high_x10 / 10
-  int _chargeSpeedPreset = 1; // 0=温和 1=标准 2=快速
+  Map<String, dynamic> _deviceInfo = {};
+  Map<String, dynamic> _controlState = {};
+  List<dynamic> _commandHistory = [];
+  double _reserveSoc = 20;
+  double _chargeTargetSoc = 100;
+  int? _chargeSpeedPreset;
   Map<String, dynamic> _bmsLimits = {};
-
-  // Tab3 — 能源计划
   List<Map<String, dynamic>> _energySchedule = [];
   int _energyScheduleRevision = 0;
   String _energyScheduleTimezone = 'Asia/Shanghai';
   bool _energyScheduleEnabled = true;
+  Map<String, dynamic>? _nextScheduleAction;
+  bool _pauseStatusKnown = false;
+  bool _scheduleEditable = false;
+  bool _savingSchedule = false;
+  Map<String, dynamic> _scheduleSettings = {};
+  Map<String, Map<String, dynamic>> _scheduleCapabilities = {};
+  Map<String, dynamic>? _energyAdvice;
+  bool _loadingEnergyAdvice = false;
+  bool _failedEnergyAdvice = false;
+  List<Map<String, dynamic>>? _energyScheduleRuns;
   List<dynamic> _controlOverrides = [];
-
-  // Tab4 — 设备信息
-  Map<String, dynamic> _deviceInfo = {};
-  Map<String, dynamic> _controlState = {};
-  List<dynamic> _commandHistory = [];
-
   bool _isListOrPage(dynamic value) =>
       value is List || (value is Map && value['items'] is List);
+
+  bool _canSend(String command) =>
+      _fresh &&
+      !_commandBusy &&
+      _allowedCommands.contains(command) &&
+      _capabilitiesFetched != null &&
+      DateTime.now().difference(_capabilitiesFetched!) <
+          const Duration(minutes: 5);
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 4, vsync: this);
+    WidgetsBinding.instance.addObserver(this);
+    _activeTab = widget.showEnergyPlan ? 2 : 0;
+    _tabController =
+        TabController(length: 4, initialIndex: _activeTab, vsync: this)
+          ..addListener(_onTabChanged);
     _fetchAllData();
-    // 自动刷新：30s 静默轮询（不闪骨架屏），保持控制页数据新鲜
-    _refreshTimer = Timer.periodic(
-      const Duration(seconds: 30),
-      (_) => _fetchAllData(showLoading: false),
-    );
+    _refreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (_visible && !_commandBusy && !_refreshing && !_savingSchedule) {
+        _fetchAllData(showLoading: false, periodic: true);
+      }
+    });
+  }
+
+  void _onTabChanged() {
+    if (_tabController.index == _activeTab) return;
+    _activeTab = _tabController.index;
+    _fetchAllData(showLoading: false);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    if (_foreground && _visible && !_commandBusy) {
+      _fetchAllData(showLoading: false);
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pollTimer?.cancel();
     _refreshTimer?.cancel();
     _tabController.dispose();
     super.dispose();
   }
 
-  // ─────────────────────────────────────────────────────────────────────
-  //  Data fetching
-  // ─────────────────────────────────────────────────────────────────────
-
-  /// 拉取全部数据。默认展示骨架屏；下拉刷新/定时轮询时 [showLoading]=false
-  /// 避免整页闪烁（参照 device_storage_page 的静默刷新模式）
-  Future<void> _fetchAllData({bool showLoading = true}) async {
-    if (mounted && showLoading) {
-      setState(() => _loading = true);
+  Future<void> _fetchAllData({
+    bool showLoading = true,
+    bool periodic = false,
+  }) async {
+    if (!mounted) return;
+    if (_refreshing) {
+      _pendingRefresh = true;
+      return;
     }
+    _refreshing = true;
+    if (showLoading) setState(() => _loading = true);
+    final tab = _activeTab;
     final results = await Future.wait([
-      _fetchControlFields(),
-      _fetchRealtimeData(),
-      _fetchEnergySchedule(),
-      _fetchControlState(),
-      _fetchCommandHistory(),
+      if (tab != 2) _fetchControlFields(force: !periodic),
+      if (tab == 0 || tab == 1) _fetchRealtimeData(),
+      if (tab == 1 || tab == 3 || (tab == 0 && !periodic)) _fetchControlState(),
+      if (tab == 2) _fetchEnergySchedule(),
+      if (tab == 2) _fetchEnergyScheduleRuns(),
+      if (tab == 3) _fetchCommandHistory(),
     ]);
-    if (mounted) {
-      setState(() {
-        _failedSectionCount = results.where((success) => !success).length;
-        _loading = false;
-      });
+    _refreshing = false;
+    if (!mounted) return;
+    if (_pendingRefresh || tab != _activeTab) {
+      _pendingRefresh = false;
+      await _fetchAllData(showLoading: false);
+      return;
     }
+    setState(() {
+      _failedSectionCount = results.where((ok) => !ok).length;
+      _allFailed = _failedSectionCount == results.length && !periodic;
+      _loading = false;
+    });
   }
 
-  Future<bool> _fetchControlFields() async {
-    final dio = getIt<Dio>();
-    bool isOnline = false;
-    Map<String, int> riskLevels = {};
-    var success = true;
-
-    try {
-      final fieldsRes =
-          await dio.get('/devices/by-sn/${widget.deviceSN}/control-fields');
-      final fieldsData = unwrapApiResponse<List<dynamic>>(
-        fieldsRes.data,
-        validate: (data) => data is List,
-        expected: 'a list',
-      );
-      // Control fields are fetched for risk metadata; UI tabs use dedicated endpoints
-      fieldsData
-          .map((e) => DeviceModelField.fromJson(e as Map<String, dynamic>))
-          .toList();
-    } catch (_) {
-      success = false;
-    }
-
-    try {
-      final capsRes = await dio
-          .get('/devices/by-sn/${widget.deviceSN}/control-capabilities');
-      final capsData = unwrapApiResponse<List<dynamic>>(
-        capsRes.data,
-        validate: (data) => data is List,
-        expected: 'a list',
-      );
-      for (final cap in capsData) {
-        if (cap is Map<String, dynamic>) {
-          final code = cap['command_code'] as String?;
-          final risk = cap['risk_level'] as int?;
-          if (code != null && risk != null) {
-            riskLevels[code] = risk;
-          }
-        }
-      }
-    } catch (_) {
-      success = false;
-    }
-
-    try {
-      final deviceRes = await dio.get('/devices/by-sn/${widget.deviceSN}');
-      final deviceData = unwrapApiResponse<Map<String, dynamic>>(
-        deviceRes.data,
-        validate: (data) => data is Map<String, dynamic>,
-        expected: 'an object',
-      );
-      isOnline = deviceData['online_status']?['online'] == true ||
-          deviceData['device']?['status'] == 1;
-      _deviceInfo = deviceData;
-    } catch (_) {
-      success = false;
-    }
-
-    if (mounted) {
-      setState(() {
-        _isOnline = isOnline;
-        _riskLevels = riskLevels;
-      });
-    }
-    return success;
-  }
-
-  Future<bool> _fetchRealtimeData() async {
+  Future<bool> _fetchControlFields({required bool force}) async {
     final dio = getIt<Dio>();
     try {
-      final res = await dio.get('/devices/by-sn/${widget.deviceSN}/realtime');
+      final res = await dio.get('/devices/by-sn/${widget.deviceSN}');
       final data = unwrapApiResponse<Map<String, dynamic>>(
         res.data,
-        validate: (value) => value is Map<String, dynamic>,
-        expected: 'an object',
+        validate: (v) => v is Map<String, dynamic>,
+        expected: 'device detail',
       );
-      if (mounted) {
-        setState(() {
-          _realtimeData = data;
-          // Infer AC output state from realtime data (V2: ac.output_power, V1: output_power)
-          final outputPower =
-              _rtPickNum(data, 'output_power', 'ac', 'output_power');
-          _acOutputOn = data['ac_output_on'] == true ||
-              data['ac_on'] == true ||
-              outputPower > 0;
-        });
+      if (!mounted) return false;
+      final wasOnline = _isOnline;
+      _deviceInfo = data;
+      _isOnline = deviceCloudOnline(data);
+      final detail = data['device'] is Map ? data['device'] as Map : data;
+      final version = [
+        for (final key in [
+          'model_id',
+          'model',
+          'reported_model',
+          'firmware_esp',
+          'firmware_arm',
+          'firmware_dsp',
+          'hardware_version',
+          'capability_revision',
+          'info_reported_at',
+        ])
+          detail[key],
+      ].join('|');
+      if (_activeTab == 3) return true;
+      final needsRecheck = _isOnline &&
+          (!wasOnline ||
+              _disabledReasons.values.any(
+                (reason) => reason == 'offline' || reason == 'stale_telemetry',
+              ));
+      if (!force &&
+          !needsRecheck &&
+          version == _capabilitiesVersion &&
+          _capabilitiesFetched != null &&
+          DateTime.now().difference(_capabilitiesFetched!) <
+              const Duration(minutes: 5)) {
+        return true;
       }
+      setState(() {
+        _allowedCommands = {};
+        _disabledReasons = {};
+      });
+      final caps = await dio
+          .get('/devices/by-sn/${widget.deviceSN}/control-capabilities');
+      final items = unwrapApiResponse<List<dynamic>>(
+        caps.data,
+        validate: (v) => v is List,
+        expected: 'control capabilities',
+      );
+      _allowedCommands = enabledDeviceCommands(items);
+      _disabledReasons = {
+        for (final item in items.whereType<Map>())
+          if (item['command_code'] is String &&
+              item['disabled_reason'] is String)
+            item['command_code'] as String: item['disabled_reason'] as String,
+      };
+      _riskLevels = {
+        for (final item in items.whereType<Map>())
+          if (item['command_code'] is String && item['risk_level'] is num)
+            item['command_code'] as String: (item['risk_level'] as num).toInt(),
+      };
+      _capabilitiesVersion = version;
+      _capabilitiesFetched = DateTime.now();
       return true;
     } catch (_) {
+      _allowedCommands = {};
+      _disabledReasons = {};
+      _capabilitiesFetched = null;
       return false;
     }
   }
 
-  Future<bool> _fetchEnergySchedule() async {
-    final dio = getIt<Dio>();
-    var success = true;
+  Future<bool> _fetchRealtimeData() async {
     try {
       final res =
-          await dio.get('/devices/by-sn/${widget.deviceSN}/energy-schedule');
+          await getIt<Dio>().get('/devices/by-sn/${widget.deviceSN}/realtime');
+      final body = unwrapApiResponse<Map<String, dynamic>>(
+        res.data,
+        validate: (v) => v is Map<String, dynamic>,
+        expected: 'realtime',
+      );
+      final inner = body['realtime'];
+      final rt = normalizeRealtimePayload(
+        inner is Map ? Map<String, dynamic>.from(inner) : body,
+      );
+      final stamp = telemetryTime(
+        body['data_time'] ?? rt['updated_at'] ?? rt['timestamp'],
+      );
+      if (!mounted) return false;
+      setState(() {
+        _diagnosticState = body['diagnostics']?['state'] as String?;
+        _powerSampleAvailable =
+            body['online'] != false && canReplaceTelemetry(_sampleTime, stamp);
+        if (canReplaceTelemetry(_sampleTime, stamp)) {
+          _realtimeData = rt;
+          _sampleTime = stamp;
+        }
+      });
+      return true;
+    } catch (_) {
+      if (mounted) setState(() => _powerSampleAvailable = false);
+      return false;
+    }
+  }
+
+  bool get _modbusPowerDevice {
+    final device = _deviceInfo['device'];
+    final detail = device is Map ? device : _deviceInfo;
+    final firmware = detail['firmware_esp'];
+    const models = {'PWR2KH12H1', '2KU', '3KU', '6KU', '12KU', 'CS-MB-PANEL'};
+    return [detail['reported_model'], detail['model']]
+            .whereType<String>()
+            .any((model) => models.contains(model.trim().toUpperCase())) ||
+        (firmware is String &&
+            firmware.trim().toLowerCase().endsWith('-modbus-full'));
+  }
+
+  bool? get _acOutputOn {
+    if (!_fresh) return null;
+    return deviceAcOutputState(_realtimeData, modbus: _modbusPowerDevice);
+  }
+
+  Future<bool> _fetchEnergySchedule() async {
+    final dio = getIt<Dio>();
+    final startRevision = _energyScheduleRevision;
+    var success = true;
+    try {
+      final res = await dio.get(_energySchedulePath);
       final data = unwrapApiResponse<Map<String, dynamic>>(
         res.data,
         validate: isEnergySchedulePayload,
         expected: 'a schedule object containing periods',
       );
-      if (mounted) {
-        setState(() {
-          _energySchedule = normalizeSchedulePeriods(data['periods']);
-          _energyScheduleRevision = (data['revision'] as num?)?.toInt() ?? 0;
-          _energyScheduleTimezone =
-              data['timezone'] as String? ?? 'Asia/Shanghai';
-          _energyScheduleEnabled = data['enabled'] as bool? ?? true;
-        });
+      if (mounted &&
+          !_savingSchedule &&
+          _energyScheduleRevision == startRevision) {
+        setState(() => _acceptEnergySchedule(data));
       }
     } catch (_) {
+      if (mounted) {
+        setState(() {
+          _scheduleEditable = false;
+          _nextScheduleAction = null;
+        });
+      }
       success = false;
     }
 
     try {
-      final res =
-          await dio.get('/devices/by-sn/${widget.deviceSN}/control-overrides');
+      final res = await dio.get(
+        '/devices/by-sn/${Uri.encodeComponent(widget.deviceSN)}/control-overrides',
+      );
       final data = unwrapApiResponse<dynamic>(
         res.data,
         validate: _isListOrPage,
@@ -259,16 +372,67 @@ class _DeviceControlPageState extends State<DeviceControlPage>
       );
       if (mounted) {
         setState(() {
+          _pauseStatusKnown = true;
           _controlOverrides = data is List
               ? data
               : (data is Map ? (data['items'] as List? ?? []) : []);
         });
       }
     } catch (_) {
+      if (mounted) {
+        setState(() {
+          _pauseStatusKnown = false;
+          _controlOverrides = [];
+        });
+      }
       success = false;
     }
     return success;
   }
+
+  void _acceptEnergySchedule(Map<String, dynamic> data) {
+    final revision = (data['revision'] as num?)?.toInt() ?? 0;
+    _energySchedule = normalizeSchedulePeriods(data['periods']);
+    _energyScheduleRevision = revision;
+    _energyScheduleTimezone = data['timezone'] as String? ?? 'Asia/Shanghai';
+    _energyScheduleEnabled = data['enabled'] as bool? ?? true;
+    final next = data['next_action'];
+    _nextScheduleAction =
+        _energyScheduleEnabled && next is Map<String, dynamic> ? next : null;
+    _scheduleEditable = data['can_edit'] as bool? ?? false;
+    final settings = data['settings'];
+    _scheduleSettings = settings is Map<String, dynamic> ? settings : {};
+    final capabilities = data['capabilities'];
+    if (capabilities is List) {
+      _scheduleCapabilities = {
+        for (final cap in capabilities.whereType<Map<String, dynamic>>())
+          if (cap['action'] is String) cap['action'] as String: cap,
+      };
+    }
+  }
+
+  Future<bool> _fetchEnergyScheduleRuns() async {
+    try {
+      final response = await getIt<Dio>().get('$_energySchedulePath/runs');
+      final data = unwrapApiResponse<List<dynamic>>(
+        response.data,
+        validate: (value) => value is List,
+        expected: 'a list of schedule runs',
+      );
+      if (mounted) {
+        setState(
+          () => _energyScheduleRuns = data.whereType<Map<String, dynamic>>().toList(),
+        );
+      }
+    } catch (_) {
+      if (mounted) setState(() => _energyScheduleRuns = null);
+      return false;
+    }
+    return true;
+  }
+
+  String get _energySchedulePath =>
+      '/devices/by-sn/${Uri.encodeComponent(widget.deviceSN)}/energy-schedule';
 
   Future<bool> _fetchControlState() async {
     final dio = getIt<Dio>();
@@ -287,21 +451,28 @@ class _DeviceControlPageState extends State<DeviceControlPage>
           _bmsLimits = (data['bms_limits'] as Map<String, dynamic>?) ??
               (data['reported']?['bms_limits'] as Map<String, dynamic>?) ??
               {};
-          // Parse SOC window from desired/reported
-          final desired = data['desired'] as Map<String, dynamic>?;
-          final reported = data['reported'] as Map<String, dynamic>?;
-          final lowSrc = desired?['soc_low'] ?? reported?['soc_low'];
-          final highSrc = desired?['soc_high'] ?? reported?['soc_high'];
-          if (lowSrc != null) {
-            _reserveSoc = (lowSrc as num).toDouble();
+          final reported = data['reported'];
+          final low = reported is Map ? reported['soc_low'] : null;
+          final high = reported is Map ? reported['soc_high'] : null;
+          _reportedSoc = low is num &&
+              high is num &&
+              low >= 0 &&
+              high <= 100 &&
+              low < high;
+          if (low is num && high is num && _reportedSoc) {
+            _reserveSoc = low.toDouble();
+            _chargeTargetSoc = high.toDouble();
           }
-          if (highSrc != null) {
-            _chargeTargetSoc = (highSrc as num).toDouble();
-          }
+          final limit = reported is Map ? reported['max_current_pct'] : null;
+          _chargeSpeedPreset =
+              switch (limit) { 30 => 0, 60 => 1, 100 => 2, _ => null };
+          final muted = reported is Map ? reported['mute'] : null;
+          if (muted is bool) _muteEnabled = muted;
         });
       }
       return true;
     } catch (_) {
+      if (mounted) setState(() => _reportedSoc = false);
       return false;
     }
   }
@@ -341,72 +512,77 @@ class _DeviceControlPageState extends State<DeviceControlPage>
     String commandCode, {
     Map<String, dynamic>? params,
   }) async {
+    if (!mounted) return;
     final l10n = AppLocalizations.of(context)!;
+    final power = const {'ac_on', 'ac_off'}.contains(commandCode);
+    if (!_canSend(commandCode) ||
+        (power && _availableAcCommand != commandCode)) {
+      return;
+    }
+    setState(() => _commandBusy = true);
+    var polling = false;
     try {
       final dio = getIt<Dio>();
-      final response = await dio.post(
-        '/devices/by-sn/${widget.deviceSN}/control',
-        data: {
-          'command': commandCode,
-          'params': params ?? {},
-        },
+      final dispatch = await dispatchDeviceCommand(
+        dio, widget.deviceSN, commandCode, params ?? {},
       );
 
       if (!mounted) return;
-      final code = response.data['code'];
-      final msg = response.data['message'] ?? l10n.commandSent;
-      final success = code == 0;
-
-      if (!success) {
-        AppToast.show(context, msg, type: ToastType.error);
+      if (dispatch.status == 'submitted') {
+        _showCommandStatusSnack('submitted');
+        await _fetchRealtimeData();
         return;
       }
-
-      final respData = response.data['data'];
-      String? taskID;
-      if (respData is Map<String, dynamic>) {
-        taskID = respData['task_id'] as String?;
-      }
-
-      if (taskID == null || taskID.isEmpty) {
-        AppToast.show(context, msg, type: ToastType.success);
-        return;
-      }
-
-      AppToast.show(context, l10n.str('control_waiting_execution'));
-
-      _pollCommandStatus(taskID);
+      AppToast.show(
+        context,
+        dispatch.uncertain
+            ? l10n.str('control_tracking_unknown', {'id': dispatch.taskId})
+            : l10n.str('control_waiting_execution'),
+      );
+      polling = true;
+      _pollCommandStatus(dispatch.taskId, uncertain: dispatch.uncertain);
     } catch (e) {
       // 异常细节仅记录日志，用户侧给可行动的固定话术
       debugPrint('command send failed [$commandCode]: $e');
       if (mounted) {
         AppToast.show(
           context,
-          l10n.str('command_send_failed_retry'),
+          e is ApiBusinessException ? e.message : l10n.str('control_result_unknown'),
           type: ToastType.error,
         );
+      }
+    } finally {
+      if (!polling && mounted) {
+        if (_visible) await _fetchControlState();
+        if (mounted) setState(() => _commandBusy = false);
       }
     }
   }
 
   /// Poll command status every 3 seconds, timeout after 60 seconds.
-  void _pollCommandStatus(String taskID) {
+  void _pollCommandStatus(String taskID, {required bool uncertain}) {
     final l10n = AppLocalizations.of(context)!;
     _pollTimer?.cancel();
     final generation = ++_pollGeneration;
     const pollInterval = Duration(seconds: 3);
     const timeout = Duration(seconds: 60);
     final startTime = DateTime.now();
-    String? lastDisplayedStatus;
+    String? lastDisplayedStatus = uncertain ? 'pending' : null;
 
     void poll() async {
       if (!mounted || generation != _pollGeneration) return;
 
+      if (!_visible) {
+        _pollTimer = Timer(pollInterval, poll);
+        return;
+      }
       if (DateTime.now().difference(startTime) >= timeout) {
         if (mounted && generation == _pollGeneration) {
+          setState(() => _commandBusy = false);
+          unawaited(_fetchAllData(showLoading: false));
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text(l10n.str('control_execution_timeout')),
+              content: Text(l10n.str('control_result_unknown')),
               backgroundColor: AppColors.warning,
               duration: const Duration(seconds: 3),
             ),
@@ -417,37 +593,24 @@ class _DeviceControlPageState extends State<DeviceControlPage>
 
       try {
         final dio = getIt<Dio>();
-        final response = await dio.get(
-          '/devices/by-sn/${widget.deviceSN}/commands',
-          queryParameters: {'task_id': taskID, 'page_size': 50},
-        );
+        final record = await fetchCommandReceipt(dio, widget.deviceSN, taskID);
 
         if (!mounted || generation != _pollGeneration) return;
-
-        final data = response.data['data'];
-        List? items;
-        if (data is Map) {
-          items = data['items'] as List?;
+        if (!_visible) {
+          _pollTimer = Timer(pollInterval, poll);
+          return;
         }
 
-        String? status;
-        if (items != null) {
-          for (final item in items) {
-            if (item is Map<String, dynamic> && item['task_id'] == taskID) {
-              status = item['status'] as String?;
-              break;
-            }
-          }
-        }
+        final status = record == null ? null : deviceCommandStatus(record);
 
         if (status != null && status != lastDisplayedStatus) {
           lastDisplayedStatus = status;
           _showCommandStatusSnack(status);
         }
 
-        if (status != null && _isTerminalStatus(status)) {
-          // Refresh data after terminal status
-          _fetchAllData();
+        if (status != null && isTerminalDeviceCommand(status)) {
+          await _fetchAllData(showLoading: false);
+          if (mounted) setState(() => _commandBusy = false);
           return;
         }
       } catch (_) {}
@@ -464,41 +627,13 @@ class _DeviceControlPageState extends State<DeviceControlPage>
     if (!mounted) return;
     final l10n = AppLocalizations.of(context)!;
 
-    String message;
-    ToastType type;
-
-    switch (status) {
-      case 'acknowledged':
-      case 'executing':
-        message = l10n.str('control_executing');
-        type = ToastType.info;
-        break;
-      case 'success':
-      case 'completed':
-        message = l10n.str('control_applied');
-        type = ToastType.success;
-        break;
-      case 'timeout':
-      case 'failed':
-      case 'cancelled':
-        message = l10n.str('control_execution_failed');
-        type = ToastType.error;
-        break;
-      default:
-        message = l10n.str('control_waiting_execution');
-        type = ToastType.info;
-        break;
-    }
-
+    final message = l10n.str(deviceCommandStatusLabel(status));
+    final type = isSuccessfulDeviceCommand(status)
+        ? ToastType.success
+        : const {'failed', 'rejected', 'cancelled'}.contains(status)
+            ? ToastType.error
+            : ToastType.info;
     AppToast.show(context, message, type: type);
-  }
-
-  bool _isTerminalStatus(String status) {
-    return status == 'success' ||
-        status == 'completed' ||
-        status == 'failed' ||
-        status == 'timeout' ||
-        status == 'cancelled';
   }
 
   // ─────────────────────────────────────────────────────────────────────
@@ -544,7 +679,7 @@ class _DeviceControlPageState extends State<DeviceControlPage>
       ),
       body: _loading
           ? const SkeletonDeviceControl()
-          : _failedSectionCount == 5
+          : _allFailed
               // 小烁警示动作插画：控制页全部数据加载失败（美术路由 C5/failure）
               ? XiaoshuoStatePanel(
                   asset: CsergyAssets.xiaoshuoWarning,
@@ -560,26 +695,28 @@ class _DeviceControlPageState extends State<DeviceControlPage>
                   children: [
                     if (_failedSectionCount > 0)
                       Material(
-                        color: _failedSectionCount == 5
+                        color: _allFailed
                             ? AppColors.error.withValues(alpha: 0.1)
                             : AppColors.warning.withValues(alpha: 0.12),
                         child: Padding(
                           padding: EdgeInsets.symmetric(
-                              horizontal: 16.w, vertical: 8.h,),
+                            horizontal: 16.w,
+                            vertical: 8.h,
+                          ),
                           child: Row(
                             children: [
                               Icon(
-                                _failedSectionCount == 5
+                                _allFailed
                                     ? Icons.error_outline
                                     : Icons.warning_amber_rounded,
-                                color: _failedSectionCount == 5
+                                color: _allFailed
                                     ? AppColors.error
                                     : AppColors.warning,
                               ),
                               SizedBox(width: 8.w),
                               Expanded(
                                 child: Text(
-                                  _failedSectionCount == 5
+                                  _allFailed
                                       ? l10n.str('control_load_failed')
                                       : l10n.str('control_partial_failed', {
                                           'count': '$_failedSectionCount',
@@ -617,7 +754,7 @@ class _DeviceControlPageState extends State<DeviceControlPage>
 
   Widget _buildOfflineWarning() {
     final l10n = AppLocalizations.of(context)!;
-    if (_isOnline) return const SizedBox.shrink();
+    if (_isOnline || _deviceInfo.isEmpty) return const SizedBox.shrink();
     return Container(
       margin: EdgeInsets.only(bottom: 12.h),
       padding: EdgeInsets.all(12.w),
@@ -653,6 +790,15 @@ class _DeviceControlPageState extends State<DeviceControlPage>
         children: [
           _buildOfflineWarning(),
 
+          if (!_fresh && _realtimeData.isNotEmpty)
+            DeviceConnectionCard(
+              icon: Icons.history,
+              connection: AppLocalizations.of(context)!.str('control_cached'),
+              connected: false,
+              dataStatus:
+                  AppLocalizations.of(context)!.str('control_result_stale'),
+              sampleTime: _sampleTime,
+            ),
           // AC 输出开关
           _buildAcOutputCard(),
 
@@ -677,7 +823,20 @@ class _DeviceControlPageState extends State<DeviceControlPage>
 
   Widget _buildAcOutputCard() {
     final l10n = AppLocalizations.of(context)!;
-    final riskLevel = _riskLevels['ac_on'] ?? _riskLevels['ac_off'] ?? 2;
+    final outputOn = _acOutputOn;
+    final action = outputOn == true ? 'ac_off' : 'ac_on';
+    final riskLevel = _riskLevels[action] ?? 2;
+    final sameReason = _disabledReasons['ac_on'] == _disabledReasons['ac_off'];
+    final hint = outputOn == null && !sameReason
+        ? null
+        : _modbusPowerDevice && _disabledReasons[action] == 'protocol_unsupported'
+            ? l10n.str('control_panel_power_unconfirmed')
+            : _commandHint(action);
+    final statusColor = switch (outputOn) {
+      true => AppColors.success,
+      false => AppColors.error,
+      null => AppColor.textSecondary(context),
+    };
     return Container(
       decoration: AppColor.card(context),
       padding: EdgeInsets.symmetric(horizontal: 16.w, vertical: 16.h),
@@ -690,14 +849,15 @@ class _DeviceControlPageState extends State<DeviceControlPage>
                 width: 40.w,
                 height: 40.w,
                 decoration: BoxDecoration(
-                  color: (_acOutputOn ? AppColors.success : AppColors.error)
-                      .withValues(alpha: 0.1),
+                  color: statusColor.withValues(alpha: 0.1),
                   borderRadius: BorderRadius.circular(10.r),
                 ),
                 child: Icon(
-                  _acOutputOn ? Icons.power_settings_new : Icons.power_off,
+                  outputOn == false
+                      ? Icons.power_off
+                      : Icons.power_settings_new,
                   size: 20.sp,
-                  color: _acOutputOn ? AppColors.success : AppColors.error,
+                  color: statusColor,
                 ),
               ),
               SizedBox(width: 12.w),
@@ -714,9 +874,11 @@ class _DeviceControlPageState extends State<DeviceControlPage>
                     ),
                     SizedBox(height: 2.h),
                     Text(
-                      _acOutputOn
-                          ? l10n.str('control_enabled')
-                          : l10n.str('control_disabled'),
+                      switch (outputOn) {
+                        true => l10n.str('control_enabled'),
+                        false => l10n.str('control_disabled'),
+                        null => l10n.str('no_data'),
+                      },
                       style: TextStyle(
                         fontSize: 12.sp,
                         color: AppColor.textSecondary(context),
@@ -749,46 +911,41 @@ class _DeviceControlPageState extends State<DeviceControlPage>
             ],
           ),
           SizedBox(height: 12.h),
-          Row(
-            children: [
-              Expanded(
-                child: FilledButton.icon(
-                  onPressed: _isOnline ? () => _toggleAcOutput(true) : null,
-                  icon: Icon(Icons.power_settings_new, size: 18.sp),
-                  label: Text(l10n.str('open')),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: AppColors.success,
-                    foregroundColor: Colors.white,
-                    disabledBackgroundColor:
-                        AppColors.success.withValues(alpha: 0.3),
-                  ),
-                ),
-              ),
-              SizedBox(width: 8.w),
-              Expanded(
-                child: FilledButton.icon(
-                  onPressed: _isOnline ? () => _toggleAcOutput(false) : null,
-                  icon: Icon(Icons.power_off, size: 18.sp),
-                  label: Text(l10n.str('close')),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: AppColors.error,
-                    foregroundColor: Colors.white,
-                    disabledBackgroundColor:
-                        AppColors.error.withValues(alpha: 0.3),
-                  ),
-                ),
-              ),
-            ],
+          DevicePowerButton(
+            startLabel: l10n.str('open'),
+            stopLabel: l10n.str('close'),
+            turnOn: outputOn == null ? null : !outputOn,
+            busy: _commandBusy,
+            onPressed: _availableAcCommand == null
+                ? null
+                : () => _toggleAcOutput(outputOn == false),
           ),
+          if (_isOnline && hint != null)
+            Text(hint)
+          else if (_isOnline &&
+              _modbusPowerDevice &&
+              !_allowedCommands.contains('ac_on') &&
+              !_allowedCommands.contains('ac_off'))
+            Text(l10n.str('control_power_capability_missing'))
+          else if (_isOnline && outputOn == null)
+            Text(l10n.str('control_power_voltage_unconfirmed')),
         ],
       ),
     );
   }
 
+  String? get _availableAcCommand {
+    final outputOn = _acOutputOn;
+    if (!_isOnline || outputOn == null) return null;
+    final command = outputOn ? 'ac_off' : 'ac_on';
+    return _canSend(command) ? command : null;
+  }
+
   void _toggleAcOutput(bool turnOn) {
     final l10n = AppLocalizations.of(context)!;
     final command = turnOn ? 'ac_on' : 'ac_off';
-    final riskLevel = _riskLevels[command] ?? 0;
+    if (_commandBusy || _availableAcCommand != command) return;
+    final riskLevel = _riskLevels[command] ?? 2;
     // 不做乐观更新：UI 状态由命令终态成功后的 _fetchAllData() 回填，
     // 避免命令失败时开关状态与设备实际状态不一致
     if (riskLevel >= 2) {
@@ -810,8 +967,8 @@ class _DeviceControlPageState extends State<DeviceControlPage>
 
   Widget _buildRunModeCard() {
     final l10n = AppLocalizations.of(context)!;
-    // V2: sys.work_state, V1: run_mode/running_mode/mode
-    final runMode = _rtPick(_realtimeData, 'run_mode', 'sys', 'work_state') ??
+    final runMode = _realtimeData['work_state'] ??
+        _realtimeData['run_mode'] ??
         _realtimeData['running_mode'] ??
         _realtimeData['mode'];
     final modeStr = _mapRunMode(runMode, l10n);
@@ -891,22 +1048,14 @@ class _DeviceControlPageState extends State<DeviceControlPage>
 
   Widget _buildEnergyFlowCard() {
     final l10n = AppLocalizations.of(context)!;
-    // V2: pv.pv_total_power, V1: pv_power
-    final pvPower =
-        _rtPickNum(_realtimeData, 'pv_power', 'pv', 'pv_total_power');
-    // V2: bat.battery_charge_power - bat.battery_discharge_power, V1: battery_power
-    final chgW = (_rtPick(_realtimeData, 'battery_charge_power', 'bat',
-            'battery_charge_power',) as num?)
-        ?.toDouble();
-    final disW = (_rtPick(_realtimeData, 'battery_discharge_power', 'bat',
-            'battery_discharge_power',) as num?)
-        ?.toDouble();
+    final rt = _realtimeData;
+    final pvPower = _watts(rt['pv_total_power'] ?? rt['pv_power']);
+    final chgW = _watts(rt['battery_charge_power'] ?? rt['charge_power']);
+    final disW = _watts(rt['battery_discharge_power'] ?? rt['discharge_power']);
     final battPower = (chgW != null || disW != null)
         ? (chgW ?? 0) - (disW ?? 0)
-        : _rtPickNum(_realtimeData, 'battery_power', 'bat', 'power');
-    // V2: ac.output_power, V1: load_power
-    final loadPower =
-        _rtPickNum(_realtimeData, 'load_power', 'ac', 'output_power');
+        : _watts(rt['battery_power']);
+    final loadPower = _watts(rt['output_power'] ?? rt['load_power']);
 
     return Container(
       decoration: AppColor.card(context),
@@ -995,7 +1144,9 @@ class _DeviceControlPageState extends State<DeviceControlPage>
         Text(
           label,
           style: TextStyle(
-              fontSize: 11.sp, color: AppColor.textSecondary(context),),
+            fontSize: 11.sp,
+            color: AppColor.textSecondary(context),
+          ),
         ),
         SizedBox(height: 2.h),
         Text(
@@ -1061,9 +1212,8 @@ class _DeviceControlPageState extends State<DeviceControlPage>
           ),
           Switch(
             value: _muteEnabled,
-            onChanged: _isOnline
+            onChanged: _canSend('set_mute')
                 ? (v) {
-                    setState(() => _muteEnabled = v);
                     _sendCommand('set_mute', params: {'enabled': v});
                   }
                 : null,

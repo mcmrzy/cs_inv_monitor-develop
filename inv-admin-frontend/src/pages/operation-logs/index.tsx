@@ -14,7 +14,7 @@ import dayjs from 'dayjs'
 import { adminApi, type AuditLog } from '@/services/adminApi'
 import { alertApi } from '@/services/alertApi'
 import { commandApi } from '@/services/commandApi'
-import { ALARM_LEVEL_MAP } from '@/utils/constants'
+import { ALARM_LEVEL_MAP, displayAlarmCode } from '@/utils/constants'
 import { queryKeys } from '@/utils/queryKeys'
 import { formatInTimezone } from '@/utils/timezone'
 import useTimezoneStore from '@/stores/timezoneStore'
@@ -389,7 +389,7 @@ const OperationLogsPage: React.FC = () => {
       dataIndex: 'fault_code',
       key: 'fault_code',
       width: 100,
-      render: (v: string) => v || '-',
+      render: displayAlarmCode,
     },
     {
       title: t('logs.faultInfo'),

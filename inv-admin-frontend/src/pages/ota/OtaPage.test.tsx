@@ -37,6 +37,58 @@ describe('OtaPage', () => {
     expect(body).not.toContain('name="hardware_versions"')
     expect(body).toContain('name="model"')
   })
+  it('submits the 2KU DSP vendor file with one operator-confirmed APP version', async () => {
+    let body = ''
+    server.use(
+      http.get(`${API_BASE}/ota/firmware`, () => HttpResponse.json({ code: 0, data: [{
+        id: '902', model: 'PWR2KH12H1', target_chip: 'esp', version: '0.6.76-modbus-unified',
+        release_status: 'published', file_size: 123, hardware_versions: [], board_codes: [],
+      }] })),
+      http.post(`${API_BASE}/ota/firmware`, async ({ request }) => {
+        body = await request.text()
+        return HttpResponse.json({ code: 0, data: { version: '1.0.8-cvte2', target_chip: 'dsp' } })
+      }),
+    )
+    renderAsAdmin(<OtaPage />, { routerProps: { initialEntries: ['/ota?tab=firmware'] } })
+    fireEvent.click(await screen.findByRole('button', { name: /上传固件/ }))
+    const dialog = await screen.findByRole('dialog')
+    const combos = dialog.querySelectorAll('[role="combobox"]')
+    fireEvent.mouseDown(combos[0])
+    fireEvent.click(await screen.findByText('2KU (PWR2KH12H1)', { selector: '.ant-select-item-option-content' }))
+    fireEvent.mouseDown(combos[1])
+    fireEvent.click(await screen.findByText('计算控制（DSP）', { selector: '.ant-select-item-option-content' }))
+    const app = await screen.findByLabelText('目标 APP 版本')
+    expect(screen.queryByLabelText('目标次版本')).not.toBeInTheDocument()
+    const name = 'PWR_2KH_12H1_A_Release_APP_V1.0.8_EN(1).bin'
+    fireEvent.change(dialog.querySelector('input[type="file"]')!, { target: { files: [new File(['bytes'], name)] } })
+    await screen.findByText(name)
+    fireEvent.change(app, { target: { value: '1.0.8' } })
+    fireEvent.click(screen.getByRole('button', { name: /确.*定/ }))
+    await waitFor(() => expect(body).toContain('1.0.8-cvte2'))
+    expect(body).toContain('PWR2KH12H1')
+    expect(body).not.toContain('cvte6p')
+  })
+  it('uploads one shared panel draft and locks the module to ESP', async () => {
+    const uploads: string[] = []
+    server.use(http.post(`${API_BASE}/ota/firmware`, async ({ request }) => {
+      uploads.push(await request.text())
+      return HttpResponse.json({ code: 0, data: { version: '0.6.73-modbus-unified', target_chip: 'esp' } })
+    }))
+    renderAsAdmin(<OtaPage />, { routerProps: { initialEntries: ['/ota?tab=firmware'] } })
+    fireEvent.click(await screen.findByRole('button', { name: /上传固件/ }))
+    const dialog = await screen.findByRole('dialog')
+    const combos = dialog.querySelectorAll('[role="combobox"]')
+    fireEvent.mouseDown(combos[0])
+    fireEvent.click(await screen.findByText('视源机型通用固件', { selector: '.ant-select-item-option-content' }))
+    expect(combos[1]).toBeDisabled()
+    expect(await screen.findByText(/仅支持 ESP 统一版应用/)).toBeInTheDocument()
+    fireEvent.change(dialog.querySelector('input[type="file"]')!, { target: { files: [new File(['bytes'], 'panel.bin')] } })
+    await screen.findByText('panel.bin')
+    fireEvent.click(screen.getByRole('button', { name: /确.*定/ }))
+    await waitFor(() => expect(uploads).toHaveLength(1))
+    expect(uploads[0]).toContain('KU-MODBUS-UNIFIED')
+    expect(uploads[0]).toMatch(/name="target_chip"\s+esp/)
+  })
   it('creates a task without hardware profiles while honoring server exclusions', async () => {
     let submitted: unknown
     server.use(
@@ -103,8 +155,9 @@ describe('OtaPage', () => {
     )
     renderAsAdmin(<OtaPage />, { routerProps: { initialEntries: ['/ota?tab=firmware'] } })
     fireEvent.click(await screen.findByRole('button', { name: /发\s*布/ }))
+    fireEvent.change(await screen.findByPlaceholderText(/SN001/), { target: { value: 'SN001, SN002 SN001' } })
     fireEvent.click(screen.getAllByRole('button', { name: /发\s*布/ }).slice(-1)[0])
-    await waitFor(() => expect(submitted).toMatchObject({ rollout_percent: 100, rollout_type: 'all' }))
+    await waitFor(() => expect(submitted).toMatchObject({ rollout_percent: 100, rollout_type: 'device', rollout_targets: 'SN001,SN002' }))
     expect(screen.queryByRole('button', { name: '配置板卡范围' })).not.toBeInTheDocument()
     expect(screen.queryByText('未配置板卡范围')).not.toBeInTheDocument()
     expect(screen.queryByText('兼容迁移窗口')).not.toBeInTheDocument()
@@ -211,6 +264,7 @@ describe('OtaPage', () => {
     // 设备固件升级页不再内嵌「全部更新记录」，聚合历史由独立 Tab 提供
     expect(await screen.findByText('选择设备')).toBeInTheDocument()
     expect(screen.queryByText('全部更新记录')).not.toBeInTheDocument()
+    expect(aggregateHistoryRequests).toBe(0)
   })
 
   it('keeps the tasks tab selected after consuming batch-create query parameters', async () => {
@@ -426,7 +480,7 @@ describe('OtaPage', () => {
     // 选中的安装包出现在上传列表中，说明 beforeUpload 已接管文件
     expect(await screen.findByText('app-release.apk')).toBeInTheDocument()
 
-    fireEvent.click(await screen.findByRole('button', { name: '上传并发布' }))
+    fireEvent.click(await screen.findByRole('button', { name: '上传并暂停发布' }))
 
     await waitFor(() => {
       expect(requestSeen).toBe(true)
@@ -435,7 +489,7 @@ describe('OtaPage', () => {
     // 直接断言 multipart 原始报文包含哪些字段，避免依赖运行时 FormData 解析
     expect(rawBody).toContain('name="file"')
     expect(rawBody).toContain('name="platform"')
-    expect(rawBody).toContain('name="rollout_percentage"')
+    expect(rawBody).toMatch(/name="rollout_percentage"\r?\n\r?\n0\r?\n/)
     // 这些字段必须由服务端从 APK 解析，前端不得提交
     for (const field of ['version_code', 'version_name', 'download_url', 'file_size', 'file_sha256', 'file_md5']) {
       expect(rawBody).not.toContain(`name="${field}"`)

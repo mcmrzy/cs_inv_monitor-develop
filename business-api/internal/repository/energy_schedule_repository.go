@@ -15,21 +15,57 @@ var ErrRevisionMismatch = errors.New("revision mismatch: schedule was modified b
 
 // EnergySchedule 设备能源计划
 type EnergySchedule struct {
-	DeviceSN  string                 `json:"device_sn"`
-	Timezone  string                 `json:"timezone"`
-	Revision  int64                  `json:"revision"`
-	Enabled   bool                   `json:"enabled"`
-	Periods   []map[string]interface{} `json:"periods"`
-	UpdatedBy *int64                 `json:"updated_by"`
-	UpdatedAt time.Time              `json:"updated_at"`
+	DeviceSN        string                   `json:"device_sn"`
+	Timezone        string                   `json:"timezone"`
+	Revision        int64                    `json:"revision"`
+	Enabled         bool                     `json:"enabled"`
+	Periods         []map[string]interface{} `json:"periods"`
+	UpdatedBy       *int64                   `json:"updated_by"`
+	UpdatedAt       time.Time                `json:"updated_at"`
+	Settings        *EnergyScheduleSettings  `json:"settings,omitempty"`
+	NextDueAt       *time.Time               `json:"next_due_at,omitempty"`
+	BindingRevision *int64                   `json:"-"`
+	ArmedActions    []string                 `json:"-"`
 }
 
 // UpsertScheduleReq 更新能源计划请求
 type UpsertScheduleReq struct {
-	Timezone string                   `json:"timezone"`
-	Enabled  bool                     `json:"enabled"`
-	Periods  []map[string]interface{} `json:"periods"`
-	UpdatedBy int64                   `json:"updated_by"`
+	Timezone     string                   `json:"timezone"`
+	Enabled      bool                     `json:"enabled"`
+	Periods      []map[string]interface{} `json:"periods"`
+	UpdatedBy    int64                    `json:"updated_by"`
+	Settings     *EnergyScheduleSettings  `json:"settings,omitempty"`
+	NextDueAt    *time.Time               `json:"-"`
+	ArmedActions []string                 `json:"-"`
+}
+
+type EnergyScheduleSettings struct {
+	Tariff             *EnergyTariff      `json:"tariff,omitempty"`
+	ReserveSOCPct      *float64           `json:"reserve_soc_pct,omitempty"`
+	BatteryCapacityKWh *float64           `json:"battery_capacity_kwh,omitempty"`
+	PVCapacityKW       *float64           `json:"pv_capacity_kw,omitempty"`
+	SmartCharge        *EnergySmartCharge `json:"smart_charge,omitempty"`
+}
+
+type EnergySmartCharge struct {
+	ReadyBy       string  `json:"ready_by"`
+	GridStart     string  `json:"grid_start"`
+	GridEnd       string  `json:"grid_end"`
+	MinimumSOCPct int     `json:"minimum_soc_pct"`
+	MaxChargeKW   float64 `json:"max_charge_kw"`
+	Automatic     bool    `json:"automatic,omitempty"`
+}
+
+type EnergyTariff struct {
+	Currency  string             `json:"currency"`
+	Bands     []EnergyTariffBand `json:"bands"`
+	Confirmed bool               `json:"confirmed"`
+}
+
+type EnergyTariffBand struct {
+	Start string  `json:"start"`
+	End   string  `json:"end"`
+	Price float64 `json:"price"`
 }
 
 // ControlOverride 临时控制覆盖
@@ -62,48 +98,87 @@ func NewEnergyScheduleRepository(db *pgxpool.Pool) *EnergyScheduleRepository {
 	return &EnergyScheduleRepository{db: db}
 }
 
-func (r *EnergyScheduleRepository) GetEnergySchedule(ctx context.Context, sn string) (*EnergySchedule, error) {
+const energyScheduleColumns = `device_sn, timezone, revision, enabled, periods, updated_by, updated_at,
+	settings, next_due_at, binding_revision, armed_actions`
+
+func scanEnergySchedule(row pgx.Row) (*EnergySchedule, error) {
 	var s EnergySchedule
-	var periodsRaw []byte
-	err := r.db.QueryRow(ctx, `
-		SELECT device_sn, timezone, revision, enabled, periods, updated_by, updated_at
-		FROM device_energy_schedules WHERE device_sn = $1`, sn).Scan(
-		&s.DeviceSN, &s.Timezone, &s.Revision, &s.Enabled, &periodsRaw, &s.UpdatedBy, &s.UpdatedAt)
+	var periodsRaw, settingsRaw []byte
+	err := row.Scan(&s.DeviceSN, &s.Timezone, &s.Revision, &s.Enabled, &periodsRaw, &s.UpdatedBy, &s.UpdatedAt,
+		&settingsRaw, &s.NextDueAt, &s.BindingRevision, &s.ArmedActions)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(periodsRaw, &s.Periods); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(settingsRaw, &s.Settings); err != nil {
+		return nil, err
+	}
+	if s.Periods == nil {
+		s.Periods = []map[string]interface{}{}
+	}
+	return &s, nil
+}
+
+func (r *EnergyScheduleRepository) GetEnergySchedule(ctx context.Context, sn string) (*EnergySchedule, error) {
+	s, err := scanEnergySchedule(r.db.QueryRow(ctx, `
+		SELECT `+energyScheduleColumns+` FROM device_energy_schedules WHERE device_sn = $1
+		AND (binding_revision IS NULL OR binding_revision=(SELECT revision FROM binding_state_revisions WHERE sn=$1))`, sn))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	if periodsRaw != nil {
-		json.Unmarshal(periodsRaw, &s.Periods)
-	}
-	return &s, nil
+	return s, nil
 }
 
 func (r *EnergyScheduleRepository) UpsertEnergySchedule(ctx context.Context, sn string, req UpsertScheduleReq, expectedRevision int64) (*EnergySchedule, error) {
-	periodsRaw, _ := json.Marshal(req.Periods)
-
-	// 使用乐观锁：如果记录已存在，则检查 revision 是否匹配
-	var s EnergySchedule
-	var periodsResult []byte
-
-	// 先尝试 INSERT ... ON CONFLICT，仅在 revision 匹配时更新
-	err := r.db.QueryRow(ctx, `
-		INSERT INTO device_energy_schedules (device_sn, timezone, revision, enabled, periods, updated_by, updated_at)
-		VALUES ($1, $2, 1, $3, $4, $5, NOW())
+	periodsRaw, err := json.Marshal(req.Periods)
+	if err != nil {
+		return nil, err
+	}
+	var settingsRaw []byte
+	if req.Settings != nil {
+		settingsRaw, err = json.Marshal(req.Settings)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if req.ArmedActions == nil {
+		req.ArmedActions = []string{}
+	}
+	s, err := scanEnergySchedule(r.db.QueryRow(ctx, `
+		INSERT INTO device_energy_schedules (device_sn, timezone, revision, enabled, periods, updated_by, updated_at, settings, next_due_at, binding_revision, armed_actions, smart_next_scan_at)
+		SELECT $1::varchar, $2::varchar, 1, $3::bool, $4::jsonb, $5::bigint, NOW(), coalesce($7::jsonb, '{}'::jsonb), $8::timestamptz, b.revision, $9::text[],
+			CASE WHEN $3 AND 'ac_charge'=ANY($9) AND $7#>>'{smart_charge,automatic}'='true' THEN NOW() END
+		FROM binding_state_revisions b JOIN devices d ON d.sn=b.sn AND d.deleted_at IS NULL
+		WHERE b.sn=$1 AND ($6::bigint=0 OR EXISTS(SELECT 1 FROM device_energy_schedules WHERE device_sn=$1))
 		ON CONFLICT (device_sn) DO UPDATE SET
 			timezone = EXCLUDED.timezone,
 			enabled = EXCLUDED.enabled,
 			periods = EXCLUDED.periods,
 			updated_by = EXCLUDED.updated_by,
 			updated_at = NOW(),
+			settings = CASE WHEN device_energy_schedules.binding_revision IS NULL OR
+			 device_energy_schedules.binding_revision=EXCLUDED.binding_revision
+			 THEN COALESCE($7::jsonb, device_energy_schedules.settings) ELSE EXCLUDED.settings END,
+			next_due_at = EXCLUDED.next_due_at,
+			binding_revision = EXCLUDED.binding_revision,
+			armed_actions = EXCLUDED.armed_actions,
+			smart_job = NULL, smart_due_at = NULL,
+			smart_next_scan_at = CASE WHEN EXCLUDED.enabled AND 'ac_charge'=ANY(EXCLUDED.armed_actions)
+			 AND (CASE WHEN $7 IS NULL AND (device_energy_schedules.binding_revision IS NULL OR
+			 device_energy_schedules.binding_revision=EXCLUDED.binding_revision)
+			 THEN device_energy_schedules.settings ELSE EXCLUDED.settings END)#>>'{smart_charge,automatic}'='true'
+			 THEN NOW() END,
 			revision = device_energy_schedules.revision + 1
-		WHERE device_energy_schedules.revision = $6
-		RETURNING device_sn, timezone, revision, enabled, periods, updated_by, updated_at`,
-		sn, req.Timezone, req.Enabled, periodsRaw, req.UpdatedBy, expectedRevision,
-	).Scan(
-		&s.DeviceSN, &s.Timezone, &s.Revision, &s.Enabled, &periodsResult, &s.UpdatedBy, &s.UpdatedAt)
+		WHERE ((device_energy_schedules.binding_revision IS NULL OR device_energy_schedules.binding_revision=EXCLUDED.binding_revision)
+		       AND device_energy_schedules.revision=$6)
+		   OR (device_energy_schedules.binding_revision<>EXCLUDED.binding_revision AND $6=0)
+		RETURNING `+energyScheduleColumns, sn, req.Timezone, req.Enabled, periodsRaw, req.UpdatedBy, expectedRevision,
+		settingsRaw, req.NextDueAt, req.ArmedActions))
 
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -112,10 +187,7 @@ func (r *EnergyScheduleRepository) UpsertEnergySchedule(ctx context.Context, sn 
 		}
 		return nil, err
 	}
-	if periodsResult != nil {
-		json.Unmarshal(periodsResult, &s.Periods)
-	}
-	return &s, nil
+	return s, nil
 }
 
 func (r *EnergyScheduleRepository) CreateControlOverride(ctx context.Context, sn string, req CreateOverrideReq) (*ControlOverride, error) {
@@ -123,8 +195,9 @@ func (r *EnergyScheduleRepository) CreateControlOverride(ctx context.Context, sn
 	var o ControlOverride
 	var valueResult []byte
 	err := r.db.QueryRow(ctx, `
-		INSERT INTO device_control_overrides (device_sn, domain, value, expires_at, task_id, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO device_control_overrides (device_sn, domain, value, expires_at, task_id, created_by, binding_revision)
+		SELECT $1::varchar, $2::varchar, $3::jsonb, $4::timestamptz, $5::uuid, $6::bigint, b.revision
+		FROM binding_state_revisions b WHERE b.sn=$1
 		RETURNING id, device_sn, domain, value, expires_at, task_id, created_by, created_at, active`,
 		sn, req.Domain, valueRaw, req.ExpiresAt, req.TaskID, req.CreatedBy,
 	).Scan(
@@ -143,6 +216,7 @@ func (r *EnergyScheduleRepository) ListActiveOverrides(ctx context.Context, sn s
 		SELECT id, device_sn, domain, value, expires_at, task_id, created_by, created_at, active
 		FROM device_control_overrides
 		WHERE device_sn = $1 AND active = TRUE AND expires_at > NOW()
+		AND (binding_revision IS NULL OR binding_revision=(SELECT revision FROM binding_state_revisions WHERE sn=$1))
 		ORDER BY created_at DESC`, sn)
 	if err != nil {
 		return nil, err
@@ -164,13 +238,14 @@ func (r *EnergyScheduleRepository) ListActiveOverrides(ctx context.Context, sn s
 		}
 		overrides = append(overrides, o)
 	}
-	return overrides, nil
+	return overrides, rows.Err()
 }
 
 func (r *EnergyScheduleRepository) CancelOverride(ctx context.Context, sn string, id int64) error {
 	tag, err := r.db.Exec(ctx, `
 		UPDATE device_control_overrides SET active = FALSE
-		WHERE device_sn = $1 AND id = $2 AND active = TRUE`, sn, id)
+		WHERE device_sn = $1 AND id = $2 AND active = TRUE
+		AND (binding_revision IS NULL OR binding_revision=(SELECT revision FROM binding_state_revisions WHERE sn=$1))`, sn, id)
 	if err != nil {
 		return err
 	}

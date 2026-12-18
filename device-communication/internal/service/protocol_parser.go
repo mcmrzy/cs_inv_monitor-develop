@@ -25,6 +25,8 @@ import (
 	"go.uber.org/zap"
 )
 
+const modbusDSPProtocol = "modbus_rtu_v1.27"
+
 type ProtocolParser struct {
 	consumer     kafkaMessageReader
 	repo         *repository.DeviceRepository
@@ -37,6 +39,7 @@ type ProtocolParser struct {
 	httpClient   *http.Client
 	batcher      *TelemetryBatcher
 
+	modbusModels sync.Map // SN -> verified Modbus inverter code, including unknown identity
 	snModelCache map[string]int32
 	snCacheMu    sync.RWMutex
 	parseEngine  *ParseRuleEngine
@@ -50,12 +53,12 @@ type ProtocolParser struct {
 
 // DeviceRegistry handles asynchronous device registration via a buffered channel.
 type DeviceRegistry struct {
-	infoCh    chan *internalDeviceInfoRequest
-	retryCh   chan *internalDeviceInfoRequest
-	httpClient *http.Client
-	apiServer  string
+	infoCh      chan *internalDeviceInfoRequest
+	retryCh     chan *internalDeviceInfoRequest
+	httpClient  *http.Client
+	apiServer   string
 	internalKey string
-	maxRetries int
+	maxRetries  int
 	baseBackoff time.Duration
 }
 
@@ -67,6 +70,7 @@ type internalDeviceInfoRequest struct {
 	FirmwareESP     string  `json:"firmware_esp"`
 	FirmwareDSP     string  `json:"firmware_dsp"`
 	FirmwareBMS     string  `json:"firmware_bms"`
+	DSPProtocol     string  `json:"dsp_protocol,omitempty"`
 	Type            string  `json:"device_type"`
 	RatedPower      float64 `json:"rated_power"`
 	RatedPowerW     int     `json:"rated_power_w"` // V2.1：协议 W 原值（与 rated_power 语义隔离）
@@ -87,12 +91,12 @@ type internalDeviceInfoRequest struct {
 // NewDeviceRegistry creates a new async device registry with buffered channels.
 func NewDeviceRegistry(apiServer, internalKey string) *DeviceRegistry {
 	return &DeviceRegistry{
-		infoCh:     make(chan *internalDeviceInfoRequest, 1000),
-		retryCh:    make(chan *internalDeviceInfoRequest, 500),
-		httpClient: &http.Client{Timeout: 5 * time.Second},
-		apiServer:  strings.TrimRight(apiServer, "/"),
+		infoCh:      make(chan *internalDeviceInfoRequest, 1000),
+		retryCh:     make(chan *internalDeviceInfoRequest, 500),
+		httpClient:  &http.Client{Timeout: 5 * time.Second},
+		apiServer:   strings.TrimRight(apiServer, "/"),
 		internalKey: internalKey,
-		maxRetries: 3,
+		maxRetries:  3,
 		baseBackoff: 100 * time.Millisecond,
 	}
 }
@@ -274,11 +278,15 @@ func (p *ProtocolParser) SetWaitGroup(wg *sync.WaitGroup) {
 }
 
 func (p *ProtocolParser) Start(ctx context.Context) {
+	var metrics *IngestMetrics
+	if p.stateManager != nil {
+		metrics = p.stateManager.GetIngestMetrics()
+	}
 	// Start multiple concurrent Kafka consumers based on workerCount
 	logger.Info("Starting protocol parser workers", zap.Int("worker_count", p.workerCount))
 	for i := 0; i < p.workerCount; i++ {
 		workerName := fmt.Sprintf("protocol-parser-%d", i)
-		go runOrderedKafkaConsumerWithRetry(ctx, workerName, p.consumer, p.processKafkaMessage, DefaultMaxRetries, DefaultBaseBackoff, nil, nil, p.wg)
+		go runOrderedKafkaConsumerWithRetry(ctx, workerName, p.consumer, p.processKafkaMessage, DefaultMaxRetries, DefaultBaseBackoff, nil, metrics, p.wg)
 	}
 	// Start async device registry
 	if p.registry != nil {
@@ -335,6 +343,50 @@ func (p *ProtocolParser) getModelID(ctx context.Context, sn string) int32 {
 		p.snCacheMu.Unlock()
 	}
 	return modelID
+}
+
+// Model-specific V3 limits require explicit INFO controller and model evidence.
+// Persist the evidence so a service restart does not depend on a panel reboot.
+func (p *ProtocolParser) modbusTelemetryModel(ctx context.Context, sn string) string {
+	if model, found := p.modbusModels.Load(sn); found {
+		return model.(string)
+	}
+	if p.rdb == nil {
+		return ""
+	}
+	model, err := p.rdb.Get(ctx, "device:telemetry:modbus_model:"+sn).Result()
+	if errors.Is(err, redis.Nil) {
+		model = ""
+	} else if err != nil {
+		return ""
+	}
+	current, _ := p.modbusModels.LoadOrStore(sn, model)
+	return current.(string)
+}
+
+func (p *ProtocolParser) reportedConfigModel(ctx context.Context, sn string) (string, bool, error) {
+	var protocol string
+	if p.rdb != nil {
+		capability, err := p.rdb.Get(ctx, "device:control:dsp_protocol:"+sn).Result()
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return "", false, err
+		}
+		protocol, _, _ = strings.Cut(capability, ":")
+	}
+	if protocol != "" && protocol != modbusDSPProtocol {
+		return "", false, nil
+	}
+	if verifiedModel := p.modbusTelemetryModel(ctx, sn); verifiedModel != "" {
+		return verifiedModel, true, nil
+	}
+	modelCode, boundProtocol, err := p.repo.GetBoundConfigModel(ctx, sn)
+	if err != nil {
+		return "", false, err
+	}
+	if protocol == modbusDSPProtocol || boundProtocol == modbusDSPProtocol {
+		return modelCode, true, nil
+	}
+	return "", false, nil
 }
 
 func (p *ProtocolParser) processKafkaMessage(ctx context.Context, message kafka.Message) error {
@@ -397,6 +449,11 @@ func (p *ProtocolParser) processMessage(ctx context.Context, raw *RawMessage) er
 	case "info", "data/info":
 		return p.handleInfo(ctx, raw)
 	case "cmd", "cmd/response", "cmd_result":
+		if raw.MsgType == "cmd/response" {
+			if receipt, ok := mqtt.DecodeEndpointReceipt(raw.SN, raw.Payload); ok {
+				return p.repo.RecordEndpointMigration(ctx, raw.SN, receipt.Revision, receipt.Status)
+			}
+		}
 		return p.handleCommandResponse(ctx, raw)
 	case "parallel":
 		return p.handleParallel(ctx, raw)
@@ -436,13 +493,22 @@ func (p *ProtocolParser) handleReportedConfigV2(ctx context.Context, raw *RawMes
 	if err != nil {
 		return permanentMessage("INVALID_REPORTED_CONFIG", err)
 	}
-	schemas, sErr := p.repo.LoadConfigSchema(ctx)
-	if sErr != nil {
-		logger.Warn("Load config schema failed, skip v2 validation", zap.String("sn", raw.SN), zap.Error(sErr))
+	modbusModel, modbus, err := p.reportedConfigModel(ctx, raw.SN)
+	if err != nil {
+		return fmt.Errorf("resolve reported config model and protocol: %w", err)
 	}
-	syncStatus, invalidKeys, err := p.repo.SaveReportedConfigV2(ctx, raw.SN, cfg, schemas)
+	schemas, err := p.repo.LoadConfigSchema(ctx, modbusModel)
+	if err != nil {
+		return fmt.Errorf("load reported config schema: %w", err)
+	}
+	syncStatus, accepted, invalidKeys, err := p.repo.SaveReportedConfigV2(ctx, raw.SN, cfg, schemas, modbus)
 	if err != nil {
 		return err
+	}
+	if accepted == nil {
+		logger.Info("Reported config v2 ignored by freshness guard",
+			zap.String("sn", raw.SN), zap.Uint64("rev", cfg.Revision), zap.Time("reported_at", cfg.EventTime))
+		return nil
 	}
 	if len(invalidKeys) > 0 {
 		logger.Warn("Reported config v2 params rejected by schema validation",
@@ -450,8 +516,8 @@ func (p *ProtocolParser) handleReportedConfigV2(ctx context.Context, raw *RawMes
 	}
 	logger.Info("Reported config v2 saved",
 		zap.String("sn", raw.SN), zap.Uint64("rev", cfg.Revision),
-		zap.Int("params", len(cfg.Values)), zap.String("sync_status", syncStatus))
-	p.cacheReportedConfig(ctx, raw.SN, cfg.Values)
+		zap.Int("params", len(cfg.Values)), zap.String("sync_status", syncStatus), zap.Time("reported_at", cfg.EventTime))
+	p.cacheReportedConfig(ctx, raw.SN, accepted)
 	return nil
 }
 
@@ -518,7 +584,7 @@ func (p *ProtocolParser) handleHeartbeat(ctx context.Context, raw *RawMessage) e
 		// RunParamDef 原值（87 个 u16），字段映射/符号/量纲/界限全部在
 		// telemetryv2.ParseHeartbeatV3 内完成——量纲知识集中到服务端一处，
 		// 固件不再承担换算（此前 ESP 侧两次换算结论错误均源于知识分散）。
-		sample, parseErr = telemetryv2.ParseHeartbeatV3(raw.SN, raw.Payload, receivedAt)
+		sample, parseErr = telemetryv2.ParseHeartbeatV3(raw.SN, raw.Payload, receivedAt, p.modbusTelemetryModel(ctx, raw.SN))
 		if parseErr != nil {
 			if saveErr := p.repo.SaveIngestError(ctx, raw.SN, raw.MsgType, raw.Payload, "INVALID_HEARTBEAT", parseErr.Error()); saveErr != nil {
 				return fmt.Errorf("%v; save ingest error: %w", parseErr, saveErr)
@@ -537,6 +603,11 @@ func (p *ProtocolParser) handleHeartbeat(ctx context.Context, raw *RawMessage) e
 		return err
 	}
 
+	// Historical samples have already been stored idempotently. They must not
+	// recover current faults, raise historical faults or replace live caches.
+	if sample.QualityFlags&telemetryv2.QualityBackfill != 0 {
+		return nil
+	}
 	if sample.QualityFlags&telemetryv2.QualityBackfill == 0 {
 		if err := p.stateManager.UpdateHeartbeat(ctx, raw.SN); err != nil {
 			logger.Warn("Failed to update heartbeat", zap.String("sn", raw.SN), zap.Error(err))
@@ -550,8 +621,8 @@ func (p *ProtocolParser) handleHeartbeat(ctx context.Context, raw *RawMessage) e
 	faultCodeIsZero := false
 	if sample.System.FaultCode != nil && *sample.System.FaultCode == 0 {
 		faultCodeIsZero = true
-	} else if sample.System.FaultCode == nil {
-		// fault_code 字段不存在时也视为无故障
+	} else if sample.System.FaultCode == nil && sample.QualityFlags&telemetryv2.QualityPartial == 0 {
+		// 保留完整旧协议的缺省行为。部分采样缺少故障码表示未知。
 		faultCodeIsZero = true
 	}
 	if faultCodeIsZero && p.stateManager.GetDeviceState(ctx, raw.SN) == StateFault {
@@ -631,8 +702,8 @@ func (p *ProtocolParser) handleHeartbeat(ctx context.Context, raw *RawMessage) e
 						"work_state": sample.System.WorkState,
 						"fault_code": sample.System.FaultCode, "alarm_code": sample.System.AlarmCode,
 						"inverter_temperature": sample.System.InverterTemperature,
-						"mos_temperature": sample.System.MOSTemperature,
-						"ambient_temperature": sample.System.AmbientTemperature,
+						"mos_temperature":      sample.System.MOSTemperature,
+						"ambient_temperature":  sample.System.AmbientTemperature,
 					},
 					"timestamp": eventTimeUnix,
 				},
@@ -746,7 +817,7 @@ func buildRealtimeV2(s *telemetryv2.Sample, sn string, eventTimeUnix int64, spec
 				"output_current": s.AC.Current, "grid_voltage": s.AC.GridVoltage,
 				"grid_frequency": s.AC.GridFrequency, "ac_input_power": s.AC.ACInputPower,
 				"ac_input_apparent_power": s.AC.ACInputApparentPower,
-				"ac_bypass_power": s.AC.ACBypassPower, "ac_bypass_apparent_power": s.AC.ACBypassApparentPower,
+				"ac_bypass_power":         s.AC.ACBypassPower, "ac_bypass_apparent_power": s.AC.ACBypassApparentPower,
 			},
 			"timestamp": eventTimeUnix,
 		},
@@ -760,7 +831,7 @@ func buildRealtimeV2(s *telemetryv2.Sample, sn string, eventTimeUnix int64, spec
 		"bat": map[string]interface{}{
 			"data": map[string]interface{}{
 				"battery_voltage": s.Battery.Voltage, "battery_soc": s.Battery.SOC,
-				"battery_current": s.Battery.Current,
+				"battery_current":      s.Battery.Current,
 				"battery_charge_power": s.Battery.ChargePower, "battery_discharge_power": s.Battery.DischargePower,
 				"battery_overcharge": s.System.BatteryOvercharge, "power": s.Battery.Power,
 			},
@@ -973,7 +1044,13 @@ func (p *ProtocolParser) handleInfo(ctx context.Context, raw *RawMessage) error 
 		}
 	}
 
-	var info model.DeviceInfo
+	var info struct {
+		model.DeviceInfo
+		ModbusACPower          bool   `json:"modbus_ac_power"`
+		ModbusBatterySettings  bool   `json:"modbus_battery_settings"`
+		ModbusSystemSettings   bool   `json:"modbus_system_settings"`
+		EnergyScheduleProtocol string `json:"energy_schedule_protocol"`
+	}
 	if err := json.Unmarshal(payloadBytes, &info); err != nil {
 		// 尝试解包字符串形式的 payload
 		var s string
@@ -986,42 +1063,85 @@ func (p *ProtocolParser) handleInfo(ctx context.Context, raw *RawMessage) error 
 		}
 	}
 	info.SN = raw.SN
+	modbusModel := ""
+	if info.DSPProtocol == modbusDSPProtocol {
+		switch info.Model {
+		case "PWR2KH12H1", "3KU", "6KU", "12KU":
+			modbusModel = info.Model
+		}
+	}
+	p.modbusModels.Store(raw.SN, modbusModel)
+	if p.rdb != nil {
+		if err := p.rdb.Set(ctx, "device:telemetry:modbus_model:"+raw.SN, modbusModel, 0).Err(); err != nil {
+			return fmt.Errorf("cache Modbus telemetry identity: %w", err)
+		}
+	}
 
 	// Use async device registry for non-blocking registration
 	if p.registry != nil {
 		p.registry.Enqueue(&internalDeviceInfoRequest{
-			SN:               info.SN,
-			Model:            info.Model,
-			Manufacturer:     info.Manufacturer,
-			FirmwareARM:      info.FirmwareARM,
-			FirmwareESP:      info.FirmwareESP,
-			FirmwareDSP:      info.FirmwareDSP,
-			FirmwareBMS:      info.FirmwareBMS,
-			Type:             info.Type,
-			RatedPower:       float64(info.RatedPower),
-			RatedPowerW:      info.RatedPower,
-			RatedVoltage:     float64(info.RatedVoltage),
-			RatedFreq:        info.RatedFreq,
-			BatteryVoltage:   info.BatteryVoltage,
-			BatteryType:      info.BatteryType,
-			CellCount:        info.CellCount,
-			TempSensorCount:  info.TempSensorCount,
-			Phase:            info.Phase,
-			InverterModule:   info.InverterModule,
-			HardwareVersion:  info.HardwareVersion,
+			SN:                info.SN,
+			Model:             info.Model,
+			Manufacturer:      info.Manufacturer,
+			FirmwareARM:       info.FirmwareARM,
+			FirmwareESP:       info.FirmwareESP,
+			FirmwareDSP:       info.FirmwareDSP,
+			FirmwareBMS:       info.FirmwareBMS,
+			DSPProtocol:       info.DSPProtocol,
+			Type:              info.Type,
+			RatedPower:        float64(info.RatedPower),
+			RatedPowerW:       info.RatedPower,
+			RatedVoltage:      float64(info.RatedVoltage),
+			RatedFreq:         info.RatedFreq,
+			BatteryVoltage:    info.BatteryVoltage,
+			BatteryType:       info.BatteryType,
+			CellCount:         info.CellCount,
+			TempSensorCount:   info.TempSensorCount,
+			Phase:             info.Phase,
+			InverterModule:    info.InverterModule,
+			HardwareVersion:   info.HardwareVersion,
 			BootloaderVersion: info.BootloaderVersion,
 		})
 	} else {
 		// Fallback to synchronous registration if registry not initialized
-		if err := p.postInternal("/api/v1/internal/device-info", info); err != nil {
+		if err := p.postInternal("/api/v1/internal/device-info", info.DeviceInfo); err != nil {
 			return err
 		}
 	}
 
 	// 同步更新 Redis 缓存中的 info 数据，保持与数据库一致
 	if p.rdb != nil {
+		// Keep explicit controller evidence beyond the telemetry cache lifetime.
+		// Missing fields in legacy INFO must not silently erase known direct mode.
+		if info.DSPProtocol == "direct_uart_03_04_25" || info.DSPProtocol == modbusDSPProtocol {
+			controller := info.DSPProtocol
+			if modbusModel != "" && info.ModbusACPower {
+				controller += ":ac_power"
+				if info.ModbusBatterySettings {
+					controller += ":battery_settings"
+					if info.ModbusSystemSettings {
+						controller += ":system_settings"
+					}
+				}
+			}
+			if err := p.rdb.Set(ctx, "device:control:dsp_protocol:"+raw.SN, controller, 0).Err(); err != nil {
+				return fmt.Errorf("cache controller protocol: %w", err)
+			}
+		}
+		energyKey := "device:control:energy_schedule_protocol:" + raw.SN
+		if ((modbusModel != "" && info.EnergyScheduleProtocol == "modbus_energy_lease_v1") ||
+			(info.DSPProtocol == "direct_uart_03_04_25" && info.EnergyScheduleProtocol == "direct_energy_lease_v1")) &&
+			strings.TrimSpace(info.FirmwareESP) != "" {
+			payload, _ := json.Marshal(map[string]string{"protocol": info.EnergyScheduleProtocol, "firmware": info.FirmwareESP})
+			if err := p.rdb.Set(ctx, energyKey, payload, time.Hour).Err(); err != nil {
+				return fmt.Errorf("cache energy schedule protocol: %w", err)
+			}
+		} else if err := p.rdb.Del(ctx, energyKey).Err(); err != nil {
+			return fmt.Errorf("clear energy schedule protocol: %w", err)
+		}
 		infoPayload := map[string]interface{}{
 			"data": map[string]interface{}{
+				"dsp_protocol":            info.DSPProtocol,
 				"model":                   info.Model,
 				"manufacturer":            info.Manufacturer,
 				"firmware_arm":            info.FirmwareARM,
@@ -1333,6 +1453,15 @@ func (p *ProtocolParser) handleCommandResponse(ctx context.Context, raw *RawMess
 	if resp.Data != nil {
 		payload["data"] = json.RawMessage(resp.Data)
 	}
+	// Submission evidence is not DSP readback/application evidence.
+	var evidence map[string]json.RawMessage
+	if json.Unmarshal(normalizedPayload, &evidence) == nil {
+		for _, key := range []string{"submitted_args", "desired_revision"} {
+			if value, ok := evidence[key]; ok {
+				payload[key] = value
+			}
+		}
+	}
 
 	if err := p.postInternal(endpoint, payload); err != nil {
 		return err
@@ -1340,7 +1469,7 @@ func (p *ProtocolParser) handleCommandResponse(ctx context.Context, raw *RawMess
 
 	// 命令闭环（文档 11.4.1）：设置类命令执行成功后立即下发 query_config 索取最新配置。
 	// query_ 查询类命令自身豁免，避免 query_config → 成功 → query_config 无限自循环。
-	if isCommandSuccess(result) && !strings.HasPrefix(resp.Cmd, "query_") && p.hub != nil {
+	if isCommandApplicationConfirmed(resp.Stage, result, resp.Success, resultCode) && !strings.HasPrefix(resp.Cmd, "query_") && p.hub != nil {
 		select {
 		case p.hub.GetCmdChan() <- &mqtt.DeviceCommand{DeviceSN: raw.SN, CmdType: "query_config"}:
 			logger.Info("query_config queued after command", zap.String("sn", raw.SN), zap.String("cmd", resp.Cmd))
@@ -1418,6 +1547,18 @@ func mapCommandResultCode(result string) *int {
 		return nil
 	}
 	return &code
+}
+
+func isCommandApplicationConfirmed(stage, result string, success bool, code *int) bool {
+	if code != nil && *code != 0 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(stage)) {
+	case "", "applied", "completed":
+		return isCommandSuccess(result) || (strings.TrimSpace(result) == "" && success)
+	default:
+		return false
+	}
 }
 
 // isCommandSuccess 判断命令执行成功（OK/success，兼容大小写）。

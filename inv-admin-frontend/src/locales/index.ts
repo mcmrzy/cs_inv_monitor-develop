@@ -23,6 +23,7 @@ import system from './system'
 import bulk from './bulk'
 import download from './download'
 import hardware from './hardware'
+import energySchedule from './energySchedule'
 
 const merge = (...objs: Record<string, string>[]) => Object.assign({}, ...objs)
 
@@ -52,6 +53,7 @@ const locales: Record<Lang, Record<string, string>> = {
     bulk.zh,
     download.zh,
     hardware.zh,
+    energySchedule.zh,
   ),
   en: merge(
     common.en,
@@ -78,6 +80,7 @@ const locales: Record<Lang, Record<string, string>> = {
     bulk.en,
     download.en,
     hardware.en,
+    energySchedule.en,
   ),
 }
 

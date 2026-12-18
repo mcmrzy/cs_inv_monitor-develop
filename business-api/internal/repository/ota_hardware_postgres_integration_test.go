@@ -56,6 +56,7 @@ func setupOTAHardwareDB(t *testing.T, migrate bool) *pgxpool.Pool {
 		paths, err := filepath.Glob(filepath.Join("..", "..", "..", "database", "migrations", "13[123]*.up.sql"))
 		require.NoError(t, err)
 		require.Len(t, paths, 3)
+		paths = append(paths, filepath.Join("..", "..", "..", "database", "migrations", "152_unified_panel_ota.up.sql"))
 		for _, path := range paths {
 			data, err := os.ReadFile(path)
 			require.NoError(t, err)
@@ -371,7 +372,11 @@ func TestOTARollbackPublishRequiresPublishedModelTarget(t *testing.T) {
 	wrongModule := seedHardwareFirmware(t, pool, "dsp", "1.0", []string{"HW-1", "HW-2"}, true)
 	draft := seedHardwareFirmware(t, pool, "arm", "1.2", []string{"HW-1", "HW-2"}, false)
 	next := seedHardwareFirmware(t, pool, "arm", "2.0", []string{"HW-1", "HW-2"}, false)
-	for _, rollback := range []int64{wrongModule.ID, draft.ID, next.ID} {
+	staged := seedHardwareFirmware(t, pool, "arm", "1.3", []string{"HW-1"}, true)
+	testGroup := seedHardwareFirmware(t, pool, "arm", "1.4", []string{"HW-1"}, true)
+	require.NoError(t, repo.UpdateFirmwareRollout(ctx, staged.ID, model.FirmwarePublishOptions{RolloutPercent: 25, RolloutType: "all"}))
+	require.NoError(t, repo.UpdateFirmwareRollout(ctx, testGroup.ID, model.FirmwarePublishOptions{RolloutPercent: 100, RolloutType: "device", RolloutTargets: "one"}))
+	for _, rollback := range []int64{wrongModule.ID, draft.ID, next.ID, staged.ID, testGroup.ID} {
 		err := repo.PublishFirmware(ctx, next.ID, 1, model.FirmwarePublishOptions{RolloutPercent: 100, RollbackToFirmwareID: &rollback})
 		require.Error(t, err, "rollback must be a distinct published build for the same model and target")
 		loaded, err := repo.GetFirmware(ctx, next.ID)
@@ -389,6 +394,11 @@ func TestOTARollbackPublishRequiresPublishedModelTarget(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 20, loaded.RolloutPercent, "historical range does not block same-model/target rollback")
 	assert.Equal(t, old1.ID, *loaded.RollbackToFirmwareID)
+	require.NoError(t, repo.UpdateFirmwareRollout(ctx, next.ID, model.FirmwarePublishOptions{RolloutPercent: 0}))
+	loaded, err = repo.GetFirmware(ctx, next.ID)
+	require.NoError(t, err)
+	assert.Nil(t, loaded.RollbackToFirmwareID)
+	assert.Zero(t, loaded.RolloutPercent)
 }
 
 func TestOTAPublishAllowsConcurrentHistoricalScopeEdit(t *testing.T) {

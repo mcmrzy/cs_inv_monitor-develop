@@ -322,3 +322,25 @@ func TestDataFreshnessChecker(t *testing.T) {
 		t.Error("expected report NOT fresh > 10min")
 	}
 }
+func TestNormalizeRealtimeDataHeartbeatSampleTime(t *testing.T) {
+	const sampled = "2026-11-19T03:20:00Z"
+	const received = "2026-11-19T03:22:00Z"
+	sampleTime, err := time.Parse(time.RFC3339, sampled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := normalizeRealtimeData(map[string]interface{}{
+		"_msg_type": "heartbeat", "_timestamp": float64(sampleTime.Unix()), "_updated_at": received,
+	})
+	if data["updated_at"] != sampled {
+		t.Errorf("updated_at = %v; want sample time %s", data["updated_at"], sampled)
+	}
+	data = normalizeRealtimeData(map[string]interface{}{"_updated_at": received})
+	if data["updated_at"] != received {
+		t.Errorf("legacy updated_at = %v; want %s", data["updated_at"], received)
+	}
+	data = normalizeRealtimeData(map[string]interface{}{"updated_at": sampled, "_updated_at": received})
+	if data["updated_at"] != sampled {
+		t.Errorf("explicit updated_at = %v; want %s", data["updated_at"], sampled)
+	}
+}

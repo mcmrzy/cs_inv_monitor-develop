@@ -3,13 +3,13 @@ import { useIsFetching, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, DatePicker, Empty, Segmented, Space, Spin, Tag, Typography } from 'antd'
 import { ProCard } from '@ant-design/pro-components'
 import {
-  ArrowRightOutlined, BarChartOutlined, BellOutlined, DesktopOutlined, ExclamationCircleOutlined,
-  LineChartOutlined, ReloadOutlined, ThunderboltOutlined, WifiOutlined,
+  ArrowRightOutlined, BarChartOutlined, BellOutlined, DashboardOutlined, DesktopOutlined,
+  ExclamationCircleOutlined, LineChartOutlined, PercentageOutlined, ReloadOutlined, ThunderboltOutlined, WifiOutlined,
 } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import ReactECharts from '@/lib/echarts'
 import { dashboardApi } from '@/services/dashboardApi'
-import { getAlarmLevelDisplay, getAlarmMessageI18nKey } from '@/utils/constants'
+import { HERO_GRADIENTS, getAlarmLevelDisplay, getAlarmMessageI18nKey } from '@/utils/constants'
 import { safeNum } from '@/utils/format'
 import { formatInTimezone } from '@/utils/timezone'
 import useTranslation from '@/hooks/useTranslation'
@@ -344,33 +344,43 @@ const DashboardPage: React.FC = () => {
     maximumFractionDigits: digits,
   })
   const metrics = [
+    { label: t('dash.deviceTotal'), value: totalDevices, icon: <DashboardOutlined />, gradient: HERO_GRADIENTS[0] },
+    { label: t('dash.deviceOnline'), value: onlineCount, icon: <WifiOutlined />, gradient: HERO_GRADIENTS[2] },
+    { label: t('dash.deviceFault'), value: faultCount, icon: <ExclamationCircleOutlined />, gradient: HERO_GRADIENTS[1] },
     {
       label: t('dash.todayGeneration'), value: knownNumber(stats?.todayEnergy), digits: 1, unit: 'kWh',
-      icon: <ThunderboltOutlined />, tone: 'primary',
-    },
-    {
-      label: t('dash.onlineRate'), value: onlineRate, digits: 1, unit: '%',
-      icon: <WifiOutlined />, tone: 'online',
-    },
-    {
-      label: t('dash.deviceFault'), value: faultCount,
-      icon: <ExclamationCircleOutlined />, tone: faultCount ? 'fault' : 'neutral',
+      icon: <ThunderboltOutlined />, gradient: HERO_GRADIENTS[3],
     },
     {
       label: t('dash.totalGeneration'), value: knownNumber(stats?.totalEnergy), digits: 1, unit: 'kWh',
-      icon: <BarChartOutlined />, tone: 'neutral',
+      icon: <LineChartOutlined />, gradient: HERO_GRADIENTS[4],
+    },
+    {
+      label: t('dash.onlineRate'), value: onlineRate, digits: 1, unit: '%',
+      icon: <PercentageOutlined />, gradient: HERO_GRADIENTS[5],
     },
   ]
   const statuses = [
-    { key: 'online', label: t('common.online'), count: onlineCount },
-    { key: 'offline', label: t('common.offline'), count: offlineCount },
-    { key: 'fault', label: t('common.fault'), count: faultCount },
+    { key: 'online', label: t('common.online'), count: onlineCount, color: '#52c41a' },
+    { key: 'offline', label: t('common.offline'), count: offlineCount, color: '#d9d9d9' },
+    { key: 'fault', label: t('common.fault'), count: faultCount, color: '#ff4d4f' },
   ]
+  const statusChart = sumOfCounts != null && sumOfCounts > 0 ? {
+    tooltip: { trigger: 'item' as const, formatter: '{b}: {c} ({d}%)' },
+    color: statuses.map(({ color }) => color),
+    series: [{
+      type: 'pie' as const,
+      radius: ['48%', '72%'],
+      itemStyle: { borderRadius: 6, borderColor: '#fff', borderWidth: 3 },
+      label: { show: false },
+      data: statuses.map(({ label, count }) => ({ name: label, value: count ?? 0 })),
+    }],
+  } : null
 
   return (
     <div className="dashboard">
       <header className="dashboard-header">
-        <Typography.Title level={1}>{t('dash.title')}</Typography.Title>
+        <Typography.Title level={4} className="dashboard-title">{t('dash.title')}</Typography.Title>
         <div className="dashboard-header-actions">
           {statsUpdatedAt > 0 && (
             <span className="dashboard-updated">
@@ -393,9 +403,9 @@ const DashboardPage: React.FC = () => {
       )}
 
       <dl className="dashboard-metrics">
-        {metrics.map(({ label, value, digits, unit, icon, tone }) => (
-          <div key={label} className={`dashboard-metric dashboard-metric--${tone}`}>
-            <dt><span className="dashboard-metric-icon" aria-hidden="true">{icon}</span><span className="dashboard-metric-label">{label}</span></dt>
+        {metrics.map(({ label, value, digits, unit, icon, gradient }) => (
+          <div key={label} className="dashboard-metric" style={{ background: gradient }}>
+            <dt><span aria-hidden="true">{icon}</span><span className="dashboard-metric-label">{label}</span></dt>
             <dd>
               <span>{formatMetric(value, digits)}</span>
               {value != null && unit && <span className="dashboard-metric-unit">{unit}</span>}
@@ -404,77 +414,35 @@ const DashboardPage: React.FC = () => {
         ))}
       </dl>
 
-      <div className="dashboard-operations">
+      <div className="dashboard-row dashboard-row--trend">
+        <ProCard
+          className="dashboard-chart"
+          title={<h2><LineChartOutlined className="dashboard-chart-icon--generation" aria-hidden="true" />{t('station.genTrend30Days')}</h2>}
+          loading={trend30DaysLoading}
+        >
+          {trend30DaysData.length > 0 ? (
+            <ReactECharts option={trend30DaysOption} style={{ height: 272 }} />
+          ) : (
+            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t(trend30DaysError ? 'dash.chartUnavailable' : 'dash.noEnergyData')} />
+          )}
+        </ProCard>
         <section aria-labelledby="dashboard-device-status" className="dashboard-panel">
           <div className="dashboard-panel-heading">
             <h2 id="dashboard-device-status"><DesktopOutlined aria-hidden="true" />{t('dash.deviceStatus')}</h2>
             {canViewDevices && <Link to="/devices" className="dashboard-panel-link">{t('dash.viewDevices')} <ArrowRightOutlined aria-hidden="true" /></Link>}
           </div>
-          <div className="dashboard-device-total">
-            <strong>{formatMetric(totalDevices)}</strong>
-            <span>{t('dash.deviceTotal')}</span>
-          </div>
-          <div className="dashboard-status-bar" aria-hidden="true">
-            {totalDevices != null && totalDevices > 0 && statuses.map(({ key, count }) => (
-              <span key={key} className={`dashboard-status--${key}`} style={{ width: `${(count ?? 0) / totalDevices * 100}%` }} />
-            ))}
-          </div>
+          {statusChart && <ReactECharts option={statusChart} style={{ height: 240 }} />}
           <ul className="dashboard-statuses">
-            {statuses.map(({ key, label, count }) => (
+            {statuses.map(({ key, label, count, color }) => (
               <li key={key}>
-                <span className={`dashboard-status-dot dashboard-status--${key}`} aria-hidden="true" />
+                <span className="dashboard-status-dot" style={{ backgroundColor: color }} aria-hidden="true" />
                 <span>{label}</span>
                 <strong>{formatMetric(count)}</strong>
               </li>
             ))}
           </ul>
         </section>
-
-        <section aria-labelledby="dashboard-recent-alerts" className="dashboard-panel">
-          <div className="dashboard-panel-heading">
-            <h2 id="dashboard-recent-alerts"><BellOutlined aria-hidden="true" />{t('dash.recentAlerts')}</h2>
-            {canViewAlerts && <Link to="/alerts" className="dashboard-panel-link">{t('dash.viewAlerts')} <ArrowRightOutlined aria-hidden="true" /></Link>}
-          </div>
-          {statsLoading ? (
-            <div className="dashboard-panel-state"><Spin aria-label={t('common.loading')} /></div>
-          ) : recentAlerts?.length ? (
-            <ul className="dashboard-alerts">
-              {recentAlerts.slice(0, 5).map((alarm) => {
-                const level = getAlarmLevelDisplay(alarm.fault_code, alarm.alarm_level)
-                const messageKey = getAlarmMessageI18nKey(alarm.fault_code)
-                return (
-                  <li key={alarm.id}>
-                    <Tag bordered={false} style={{ backgroundColor: `${level.color}1c` }}>{level.i18nKey ? t(level.i18nKey) : level.label}</Tag>
-                    <div className="dashboard-alert-details">
-                      <strong>{messageKey ? t(messageKey) : alarm.fault_message || alarm.fault_code || '—'}</strong>
-                      <span>{alarm.device_sn}</span>
-                    </div>
-                    {alarm.occurred_at && (
-                      <time dateTime={alarm.occurred_at}>{formatInTimezone(alarm.occurred_at, timezone, 'MM-DD HH:mm')}</time>
-                    )}
-                  </li>
-                )
-              })}
-            </ul>
-          ) : (
-            <div className="dashboard-panel-state">
-              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t(recentAlerts ? 'dash.noAlerts' : 'dash.alertsUnavailable')} />
-            </div>
-          )}
-        </section>
       </div>
-
-      <ProCard
-        className="dashboard-chart"
-        title={<h2><LineChartOutlined aria-hidden="true" />{t('station.genTrend30Days')}</h2>}
-        loading={trend30DaysLoading}
-      >
-        {trend30DaysData.length > 0 ? (
-          <ReactECharts option={trend30DaysOption} style={{ height: 272 }} />
-        ) : (
-          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t(trend30DaysError ? 'dash.chartUnavailable' : 'dash.noEnergyData')} />
-        )}
-      </ProCard>
 
       <ProCard
         className="dashboard-chart"
@@ -506,7 +474,7 @@ const DashboardPage: React.FC = () => {
 
       <ProCard
         className="dashboard-chart"
-        title={<h2><BarChartOutlined aria-hidden="true" />{t('dash.energyOverview')}</h2>}
+        title={<h2><BarChartOutlined className="dashboard-chart-icon--energy" aria-hidden="true" />{t('dash.energyOverview')}</h2>}
         extra={
           <Segmented size="small" value={energyOverviewPeriod} onChange={setEnergyOverviewPeriod}
             options={[
@@ -527,26 +495,60 @@ const DashboardPage: React.FC = () => {
         )}
       </ProCard>
 
-      <ProCard
-        className="dashboard-chart"
-        title={<h2><BarChartOutlined aria-hidden="true" />{t('dash.stationRank')}</h2>}
-        loading={rankingLoading}
-        extra={
-          <Segmented size="small" value={rankingPeriod} onChange={setRankingPeriod}
-            options={[
-              { label: t('dash.today'), value: 'today' },
-              { label: t('dash.thisWeek'), value: 'week' },
-              { label: t('dash.thisMonth'), value: 'month' },
-            ]}
-          />
-        }
-      >
-        {rankingData.length > 0 ? (
-          <ReactECharts option={rankingOption} style={{ height: 300 }} />
-        ) : (
-          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t(rankingError ? 'dash.chartUnavailable' : 'dash.noStationData')} />
-        )}
-      </ProCard>
+      <div className="dashboard-row dashboard-row--ranking">
+        <ProCard
+          className="dashboard-chart"
+          title={<h2><BarChartOutlined aria-hidden="true" />{t('dash.stationRank')}</h2>}
+          loading={rankingLoading}
+          extra={
+            <Segmented size="small" value={rankingPeriod} onChange={setRankingPeriod}
+              options={[
+                { label: t('dash.today'), value: 'today' },
+                { label: t('dash.thisWeek'), value: 'week' },
+                { label: t('dash.thisMonth'), value: 'month' },
+              ]}
+            />
+          }
+        >
+          {rankingData.length > 0 ? (
+            <ReactECharts option={rankingOption} style={{ height: 300 }} />
+          ) : (
+            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t(rankingError ? 'dash.chartUnavailable' : 'dash.noStationData')} />
+          )}
+        </ProCard>
+        <section aria-labelledby="dashboard-recent-alerts" className="dashboard-panel">
+          <div className="dashboard-panel-heading">
+            <h2 id="dashboard-recent-alerts"><BellOutlined aria-hidden="true" />{t('dash.recentAlerts')}</h2>
+            {canViewAlerts && <Link to="/alerts" className="dashboard-panel-link">{t('dash.viewAlerts')} <ArrowRightOutlined aria-hidden="true" /></Link>}
+          </div>
+          {statsLoading ? (
+            <div className="dashboard-panel-state"><Spin aria-label={t('common.loading')} /></div>
+          ) : recentAlerts?.length ? (
+            <ul className="dashboard-alerts">
+              {recentAlerts.slice(0, 5).map((alarm) => {
+                const level = getAlarmLevelDisplay(alarm.fault_code, alarm.alarm_level)
+                const messageKey = getAlarmMessageI18nKey(alarm.fault_code)
+                return (
+                  <li key={alarm.id}>
+                    <Tag color={level.color}>{level.i18nKey ? t(level.i18nKey) : level.label}</Tag>
+                    <div className="dashboard-alert-details">
+                      <strong>{messageKey ? t(messageKey) : alarm.fault_message || alarm.fault_code || '—'}</strong>
+                      <span>{alarm.device_sn}</span>
+                    </div>
+                    {alarm.occurred_at && (
+                      <time dateTime={alarm.occurred_at}>{formatInTimezone(alarm.occurred_at, timezone, 'MM-DD HH:mm')}</time>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          ) : (
+            <div className="dashboard-panel-state">
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t(recentAlerts ? 'dash.noAlerts' : 'dash.alertsUnavailable')} />
+            </div>
+          )}
+        </section>
+      </div>
     </div>
   )
 }

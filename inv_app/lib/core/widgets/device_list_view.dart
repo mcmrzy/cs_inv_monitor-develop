@@ -16,11 +16,15 @@ import 'package:intl/intl.dart';
 class DeviceSearchBar extends StatefulWidget {
   final ValueChanged<String>? onSearchChanged;
   final String? hintText;
+  final EdgeInsetsGeometry? padding;
+  final Color? fillColor;
 
   const DeviceSearchBar({
     super.key,
     this.onSearchChanged,
     this.hintText,
+    this.padding,
+    this.fillColor,
   });
 
   @override
@@ -38,29 +42,36 @@ class _DeviceSearchBarState extends State<DeviceSearchBar> {
 
   @override
   Widget build(BuildContext context) {
-    final l10n = AppLocalizations.of(context)!;
+    final l10n = AppLocalizations.of(context);
     return Padding(
-      padding: EdgeInsets.fromLTRB(16.w, 12.h, 16.w, 8.h),
+      padding: widget.padding ?? EdgeInsets.fromLTRB(16.w, 12.h, 16.w, 8.h),
       child: TextField(
         controller: _controller,
-        onChanged: widget.onSearchChanged,
+        textInputAction: TextInputAction.search,
+        onChanged: (value) {
+          setState(() {});
+          widget.onSearchChanged?.call(value);
+        },
         cursorColor: AppColors.primary,
         style: TextStyle(fontSize: 15.sp),
         decoration: InputDecoration(
-          hintText: widget.hintText ?? l10n.searchDeviceHint,
+          hintText: widget.hintText ?? l10n?.searchDeviceHint ?? 'Search devices',
           hintStyle: TextStyle(fontSize: 14.sp, color: AppColor.textHint(context)),
           prefixIcon: Icon(Icons.search_rounded, size: 20, color: AppColor.textHint(context)),
           suffixIcon: _controller.text.isNotEmpty
               ? IconButton(
+                  tooltip: Localizations.localeOf(context).languageCode == 'zh'
+                      ? '清除搜索'
+                      : 'Clear search',
                   icon: Icon(Icons.close_rounded, size: 18, color: AppColor.textHint(context)),
                   onPressed: () {
-                    _controller.clear();
+                    setState(_controller.clear);
                     widget.onSearchChanged?.call('');
                   },
                 )
               : null,
           filled: true,
-          fillColor: AppColor.surfaceHover(context),
+          fillColor: widget.fillColor ?? AppColor.surfaceHover(context),
           contentPadding: EdgeInsets.symmetric(horizontal: 14.w, vertical: 12.h),
           border: OutlineInputBorder(borderRadius: BorderRadius.circular(12.r), borderSide: BorderSide.none),
           enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12.r), borderSide: BorderSide.none),
@@ -230,6 +241,13 @@ class _DeviceCardState extends State<DeviceCard>
     final ratedPower = deviceRatedWatts(widget.device);
     final battery = deviceBattery(widget.device);
     final batteryLive = isOnline && battery?.onlineAt(DateTime.now()) == true;
+    final batteryStatus = !isOnline
+        ? l10n.str('offline_data_hint')
+        : battery?.online == false
+            ? l10n.str('storage_summary_offline')
+            : battery?.onlineAt(DateTime.now()) == false
+                ? l10n.str('storage_bms_expired')
+                : l10n.str('storage_summary_unknown');
     final updated = DateTime.tryParse('${widget.device['telemetry_updated_at'] ?? ''}');
     final fresh = isOnline && updated != null &&
         DateTime.now().difference(updated).inSeconds >= 0 &&
@@ -331,7 +349,7 @@ class _DeviceCardState extends State<DeviceCard>
                     SizedBox(width: 8.w),
                     Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                       Text(l10n.deviceTypeStorage, style: TextStyle(fontSize: 13.sp, fontWeight: FontWeight.w600)),
-                      Text(batteryLive ? '${battery.soc?.toStringAsFixed(1) ?? '--'}% SOC  |  ${devicePowerLabel(battery.voltage == null || battery.current == null ? null : battery.voltage! * battery.current!)}' : l10n.str('storage_summary_offline'), style: TextStyle(fontSize: 12.sp, color: AppColor.textSecondary(context))),
+                      Text(batteryLive ? '${battery.soc?.toStringAsFixed(1) ?? '--'}% SOC  |  ${devicePowerLabel(battery.voltage == null || battery.current == null ? null : battery.voltage! * battery.current!)}' : batteryStatus, style: TextStyle(fontSize: 12.sp, color: AppColor.textSecondary(context))),
                     ],),),
                     Icon(Icons.chevron_right, size: 20, color: AppColor.textHint(context)),
                   ],),),

@@ -13,19 +13,18 @@ import 'package:inv_app/core/config/app_config.dart';
 /// - 主动互联网探活：覆盖"连着 WiFi 但无互联网"场景
 ///   （路由器断宽带/欠费、captive portal 等，链路层状态为已连接）
 ///
-/// 对称滞回：判离线需连续多次确认，恢复在线同样需连续确认，
-/// 避免网络抖动时状态横跳（banner/模式快速闪烁）。
+/// 连续失败才判离线，云端 API 恢复后立即回到在线。
 ///
 /// 注意：外部主动调用 [checkConnectivity] 不计入"离线确认"计数（避免多处
 /// 并发/先后调用放大误判），离线确认仅由系统状态事件与定时重试驱动。
 class NetworkStatusService {
   final Connectivity _connectivity;
+  final Future<bool> Function(Uri) _probeApi;
   StreamSubscription<List<ConnectivityResult>>? _subscription;
   final _statusController = StreamController<bool>.broadcast();
 
   bool _isOnline = true;
   int _offlineStreak = 0;
-  int _onlineStreak = 0;
   Timer? _recheckTimer;
 
   /// 最近一次链路状态是否非 none（探活调度用：链路断开时无需探活）
@@ -39,9 +38,6 @@ class NetworkStatusService {
   /// 连续检测到无网络的次数阈值，达到才确认离线
   static const int _offlineConfirmThreshold = 3;
 
-  /// 恢复在线的连续确认阈值（对称滞回，防抖动横跳）
-  static const int _onlineConfirmThreshold = 2;
-
   /// 确认重试间隔
   static const Duration _recheckInterval = Duration(seconds: 2);
 
@@ -52,10 +48,13 @@ class NetworkStatusService {
   static const int _probeFailThreshold = 2;
 
   /// 单次探活超时
-  static const Duration _probeTimeout = Duration(seconds: 3);
+  static const Duration _probeTimeout = Duration(seconds: 5);
 
-  NetworkStatusService({required Connectivity connectivity})
-      : _connectivity = connectivity;
+  NetworkStatusService({
+    required Connectivity connectivity,
+    Future<bool> Function(Uri)? probeApi,
+  })  : _connectivity = connectivity,
+        _probeApi = probeApi ?? _requestPublicConfig;
 
   /// 当前是否在线
   bool get isOnline => _isOnline;
@@ -101,15 +100,13 @@ class NetworkStatusService {
     _confirm(results);
   }
 
-  /// 确认检测结果：只有系统事件与定时重试参与，累计到阈值才判离线；
-  /// 恢复在线同样需要连续确认（对称滞回）
+  /// 只有系统事件和定时重试参与链路离线确认。
   void _confirm(List<ConnectivityResult> results) {
     if (!results.contains(ConnectivityResult.none)) {
       _handleLinkUp();
       return;
     }
     _linkUp = false;
-    _onlineStreak = 0;
     _offlineStreak++;
     // 无论是否达到阈值都继续重试：判离线后也能在网络恢复时自动回到在线
     _scheduleRecheck();
@@ -118,26 +115,15 @@ class NetworkStatusService {
     }
   }
 
-  /// 链路恢复：对称滞回——连续确认达到阈值才广播在线，
-  /// 避免 WiFi 抖动时状态横跳；在线后立即触发一次互联网探活
+  /// 链路一恢复就探活。系统可能只发一次恢复事件。
   void _handleLinkUp({bool probeNow = false}) {
+    final restored = !_linkUp;
     _linkUp = true;
     _offlineStreak = 0;
     _recheckTimer?.cancel();
     _recheckTimer = null;
-
-    if (_isOnline) {
-      if (probeNow) unawaited(_runInternetProbe());
-      return;
-    }
-
-    _onlineStreak++;
-    if (_onlineStreak >= _onlineConfirmThreshold) {
-      _onlineStreak = 0;
-      _setOnline(true);
-      // 链路恢复后立即探活一次：若"连 WiFi 无互联网"会由探活纠正回离线
-      unawaited(_runInternetProbe());
-    }
+    if (restored) _probeFailStreak = 0;
+    if (restored || probeNow || !_isOnline) unawaited(_runInternetProbe());
   }
 
   /// 延迟重试确认（重试结果参与离线确认）
@@ -155,12 +141,20 @@ class NetworkStatusService {
   /// 链路断开（飞行模式等）时跳过：探活必然失败且无意义。
   Future<void> _runInternetProbe() async {
     if (!_linkUp || _probing) return;
+    final baseUrl = AppConfig.apiBaseUrl;
+    final base = Uri.tryParse(baseUrl);
+    if (base == null || base.host.isEmpty) return;
+    final path = base.path.replaceFirst(RegExp(r'/+$'), '');
     _probing = true;
     bool reachable;
     try {
-      reachable = await _probeInternet();
+      reachable = await _probeApi(base.replace(path: '$path/config/public'));
     } finally {
       _probing = false;
+    }
+    if (!_linkUp || _statusController.isClosed ||
+        baseUrl != AppConfig.apiBaseUrl) {
+      return;
     }
 
     if (reachable) {
@@ -168,7 +162,6 @@ class NetworkStatusService {
       // 曾因探活失败判离线、但链路一直正常：探活恢复即回到在线
       if (!_isOnline && _linkUp) {
         _offlineStreak = 0;
-        _onlineStreak = 0;
         _setOnline(true);
       }
     } else {
@@ -181,20 +174,15 @@ class NetworkStatusService {
     }
   }
 
-  /// 对 API 基址发起 HEAD 请求：任何 HTTP 响应（含 4xx）都视为互联网可达；
-  /// 连接/握手/超时失败视为不可达
-  Future<bool> _probeInternet() async {
-    final uri = Uri.tryParse(AppConfig.apiBaseUrl);
-    if (uri == null || uri.host.isEmpty) return true; // 无法探测时保持乐观
-
+  /// 验证实际 API，避免下载页重定向或 Wi-Fi 登录页影响判断。
+  static Future<bool> _requestPublicConfig(Uri uri) async {
     final client = HttpClient()..connectionTimeout = _probeTimeout;
     try {
-      final request = await client
-          .headUrl(uri.replace(path: '/'))
-          .timeout(_probeTimeout);
+      final request = await client.getUrl(uri).timeout(_probeTimeout);
+      request.followRedirects = false;
       final response = await request.close().timeout(_probeTimeout);
-      await response.drain<void>();
-      return true;
+      return response.statusCode == HttpStatus.ok &&
+          response.headers.contentType?.mimeType == 'application/json';
     } catch (_) {
       return false;
     } finally {

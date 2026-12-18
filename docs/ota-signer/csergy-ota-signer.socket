@@ -1,0 +1,13 @@
+[Unit]
+Description=CSERGY local OTA signing socket
+
+[Socket]
+ListenStream=/run/csergy-ota/signer.sock
+SocketMode=0660
+SocketUser=root
+SocketGroup=csergy-ota-client
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

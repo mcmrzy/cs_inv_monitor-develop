@@ -84,8 +84,59 @@ void main() {
   // DashboardLoadRequested
   // ---------------------------------------------------------------------------
   group('DashboardLoadRequested', () {
+    test('shows statistics while the other requests are still in flight',
+        () async {
+      final stats = Completer<Either<Failure, Map<String, dynamic>>>();
+      final trend = Completer<Either<Failure, List<TrendDataPoint>>>();
+      final distribution = Completer<Either<Failure, Map<String, dynamic>>>();
+      final ranking = Completer<Either<Failure, List<StationRankItem>>>();
+      when(() => mockDashboardRepository.getStatistics())
+          .thenAnswer((_) => stats.future);
+      when(() => mockDashboardRepository.getTrendData(type: any(named: 'type')))
+          .thenAnswer((_) => trend.future);
+      when(() => mockDashboardRepository.getDeviceDistribution())
+          .thenAnswer((_) => distribution.future);
+      when(() => mockDashboardRepository.getStationRanking())
+          .thenAnswer((_) => ranking.future);
+      when(() => mockDataCacheService.save(any(), any()))
+          .thenAnswer((_) async {});
+
+      final preview = dashboardBloc.stream.firstWhere(
+        (state) => state is DashboardLoaded,
+      );
+      dashboardBloc.add(const DashboardLoadRequested());
+      await Future<void>.delayed(Duration.zero);
+      verify(() => mockDashboardRepository.getTrendData(type: 'day')).called(1);
+      verify(() => mockDashboardRepository.getDeviceDistribution()).called(1);
+      verify(() => mockDashboardRepository.getStationRanking()).called(1);
+
+      stats.complete(right({'todayEnergy': 25.3}));
+      final state = await preview.timeout(const Duration(seconds: 2))
+          as DashboardLoaded;
+      expect(state.data.todayEnergy, 25.3);
+      expect(state.pendingSections, contains(DashboardSection.ranking));
+      final refresh = Completer<void>();
+      dashboardBloc.add(DashboardLoadRequested(completion: refresh));
+      await Future<void>.delayed(Duration.zero);
+      expect(refresh.isCompleted, isFalse);
+      verify(() => mockDashboardRepository.getStatistics()).called(1);
+      verifyNever(() => mockDataCacheService.save(any(), any()));
+
+      trend.complete(right([]));
+      distribution.complete(right({}));
+      final finished = dashboardBloc.stream.firstWhere(
+        (state) => state is DashboardLoaded && state.data.stationRanking.isNotEmpty,
+      );
+      ranking.complete(right([const StationRankItem(
+        stationId: 1, stationName: 'Station A', energy: 1, deviceCount: 1,
+      ),]),);
+      await finished.timeout(const Duration(seconds: 2));
+      await refresh.future.timeout(const Duration(seconds: 2));
+      expect((dashboardBloc.state as DashboardLoaded).pendingSections, isEmpty);
+    });
+
     blocTest<DashboardBloc, DashboardState>(
-      'emits [DashboardLoading, DashboardLoaded] when all APIs succeed',
+      'settles with all sections available when all APIs succeed',
       build: () {
         when(() => mockDashboardRepository.getStatistics()).thenAnswer(
           (_) async => right<Failure, Map<String, dynamic>>({
@@ -131,14 +182,12 @@ void main() {
         return dashboardBloc;
       },
       act: (bloc) => bloc.add(const DashboardLoadRequested()),
-      expect: () => [
-        isA<DashboardLoading>(),
-        isA<DashboardLoaded>().having(
-          (state) => state.failedSections,
-          'failedSections',
-          isEmpty,
-        ),
-      ],
+      verify: (bloc) {
+        final overview = bloc.state as DashboardLoaded;
+        expect(overview.pendingSections, isEmpty);
+        expect(overview.failedSections, isEmpty);
+        verify(() => mockDataCacheService.save(any(), any())).called(1);
+      },
     );
 
     blocTest<DashboardBloc, DashboardState>(
@@ -259,14 +308,17 @@ void main() {
         return dashboardBloc;
       },
       act: (bloc) => bloc.add(const DashboardLoadRequested()),
-      expect: () => [
-        isA<DashboardLoading>(),
-        isA<DashboardLoaded>().having(
-          (state) => state.failedSections,
-          'failedSections',
-          containsAll(['trend', 'distribution', 'ranking']),
-        ),
-      ],
+      verify: (bloc) {
+        final overview = bloc.state as DashboardLoaded;
+        expect(overview.pendingSections, isEmpty);
+        expect(overview.failedSections, {
+          DashboardSection.trend,
+          DashboardSection.distribution,
+          DashboardSection.ranking,
+        });
+        expect(overview.data.todayEnergy, 25.3);
+        verifyNever(() => mockDataCacheService.save(any(), any()));
+      },
     );
   });
 

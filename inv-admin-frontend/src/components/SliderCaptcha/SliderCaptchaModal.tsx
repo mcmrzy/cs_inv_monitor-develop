@@ -1,4 +1,4 @@
-import React, { useRef } from 'react'
+import React, { useRef, useState } from 'react'
 import SliderCaptcha from 'rc-slider-captcha'
 import { Modal, App } from 'antd'
 import {
@@ -28,6 +28,18 @@ const SliderCaptchaModal: React.FC<SliderCaptchaModalProps> = ({
   const { message } = App.useApp()
   const { t } = useTranslation()
   const challengeRef = useRef('')
+
+  const [width, setWidth] = useState(0)
+  const sizeObserver = useRef<ResizeObserver>()
+  const measure = React.useCallback((node: HTMLDivElement | null) => {
+    sizeObserver.current?.disconnect()
+    if (!node) return
+    const sync = () => setWidth(Math.min(320, node.clientWidth))
+    sync()
+    const observer = new ResizeObserver(sync)
+    observer.observe(node)
+    sizeObserver.current = observer
+  }, [])
 
   // 请求拼图数据
   const request = async () => {
@@ -62,7 +74,7 @@ const SliderCaptchaModal: React.FC<SliderCaptchaModalProps> = ({
         },
         body: JSON.stringify({
           challengeId: challengeRef.current,
-          x: data.x,
+          x: Math.round(data.x * 320 / width),
           duration: data.duration,
         }),
       })
@@ -119,7 +131,7 @@ const SliderCaptchaModal: React.FC<SliderCaptchaModalProps> = ({
       }}
       className="slider-captcha-modal"
     >
-      <div style={{ padding: '24px' }}>
+      <div style={{ padding: '16px clamp(6px, 3vw, 16px)' }}>
         {/* Tip Text */}
         <p style={{ 
           color: '#475569', 
@@ -132,26 +144,27 @@ const SliderCaptchaModal: React.FC<SliderCaptchaModalProps> = ({
         </p>
 
         {/* Slider Captcha Container with Custom Styles */}
-        <div style={{
-          position: 'relative',
+        <div ref={measure} style={{
+          maxWidth: 322, margin: '0 auto', position: 'relative',
           borderRadius: 16,
           overflow: 'hidden',
           boxShadow: '0 4px 16px rgba(0, 0, 0, 0.08)',
           border: '1px solid #e2e8f0',
           background: '#fff',
         }}>
-          <SliderCaptcha
+          {width > 0 && <SliderCaptcha
+            key={width}
             mode="embed"
             request={request}
             onVerify={onVerify}
-            bgSize={{ width: 320, height: 160 }}
-            puzzleSize={{ width: 60 }}
+            bgSize={{ width, height: width / 2 }}
+            puzzleSize={{ width: 60 * width / 320 }}
             showRefreshIcon
             autoRefreshOnError
             errorHoldDuration={1000}
             limitErrorCount={3}
             tipText={{
-              default: t('captcha.drag'),
+              default: width < 300 ? t('captcha.title') : t('captcha.drag'),
               loading: t('captcha.loading'),
               moving: t('captcha.moving'),
               verifying: t('captcha.verifying'),
@@ -178,7 +191,7 @@ const SliderCaptchaModal: React.FC<SliderCaptchaModalProps> = ({
               borderRadius: 12,
               overflow: 'hidden',
             } as React.CSSProperties}
-          />
+          />}
         </div>
       </div>
     </Modal>

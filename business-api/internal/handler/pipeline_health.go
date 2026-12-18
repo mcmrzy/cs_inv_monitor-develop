@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
+	"sync"
 	"time"
 
 	"inv-api-server/pkg/response"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
@@ -59,22 +60,26 @@ type PipelineHealthResponse struct {
 
 // PipelineMetricsResponse contains aggregated metrics for the data pipeline
 type PipelineMetricsResponse struct {
-	OnlineDeviceCount   int     `json:"online_device_count"`
-	TotalDeviceCount    int     `json:"total_device_count"`
-	MessageRate         float64 `json:"message_rate"`
-	DLQPending          int     `json:"dlq_pending"`
-	KafkaLag            float64 `json:"kafka_lag"`
-	CommandsSent        int     `json:"commands_sent"`
-	CommandsAcked       int     `json:"commands_acked"`
-	CommandsExpired     int     `json:"commands_expired"`
-	CommandsSuccessRate float64 `json:"commands_success_rate"`
+	OnlineDeviceCount   int       `json:"online_device_count"`
+	TotalDeviceCount    int       `json:"total_device_count"`
+	MessageRate         *float64  `json:"message_rate"`
+	DLQPending          int       `json:"dlq_pending"`
+	KafkaLag            *float64  `json:"kafka_lag"`
+	CommandsSent        int       `json:"commands_sent"`
+	CommandsAcked       int       `json:"commands_acked"`
+	CommandsExpired     int       `json:"commands_expired"`
+	CommandsApplied     int       `json:"commands_applied"`
+	CommandsAppliedRate *float64  `json:"commands_applied_rate"`
+	CommandsSuccessRate *float64  `json:"commands_success_rate"`
 	SnapshotTime        time.Time `json:"snapshot_time"`
 }
 
 // PipelineHealthHandler handles pipeline health aggregation endpoints
 type PipelineHealthHandler struct {
-	rdb *redis.Client
-	db  *pgxpool.Pool
+	mu     sync.Mutex
+	cached *PipelineMetricsResponse
+	rdb    *redis.Client
+	db     *pgxpool.Pool
 }
 
 // NewPipelineHealthHandler creates a new PipelineHealthHandler instance
@@ -148,8 +153,12 @@ func (h *PipelineHealthHandler) GetPipelineHealth(c *gin.Context) {
 	}
 
 	// Get device counts for summary
-	onlineCount, _ := h.getOnlineDeviceCount(ctx)
-	totalCount := h.getTotalDeviceCount(ctx)
+	snapshot, err := h.snapshot(ctx)
+	if err != nil {
+		response.InternalError(c, "Failed to get device count")
+		return
+	}
+	onlineCount, totalCount := snapshot.OnlineDeviceCount, snapshot.TotalDeviceCount
 	connRate := "0%"
 	if totalCount > 0 {
 		connRate = fmt.Sprintf("%.1f%%", float64(onlineCount)/float64(totalCount)*100)
@@ -259,8 +268,21 @@ func (h *PipelineHealthHandler) checkServiceHealth(ctx context.Context, serviceN
 // @Tags System Health
 // @Router /api/v1/system/pipeline-metrics [get]
 func (h *PipelineHealthHandler) GetPipelineMetrics(c *gin.Context) {
-	ctx := c.Request.Context()
+	metrics, err := h.snapshot(c.Request.Context())
+	if err != nil {
+		response.InternalError(c, "Failed to get device count")
+		return
+	}
+	response.Success(c, metrics)
+}
 
+// The health card, metrics view and SSE subscribers share one immutable snapshot.
+func (h *PipelineHealthHandler) snapshot(ctx context.Context) (*PipelineMetricsResponse, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cached != nil && time.Since(h.cached.SnapshotTime) < 10*time.Second {
+		return h.cached, nil
+	}
 	metrics := &PipelineMetricsResponse{
 		SnapshotTime: time.Now().UTC(),
 	}
@@ -268,8 +290,7 @@ func (h *PipelineHealthHandler) GetPipelineMetrics(c *gin.Context) {
 	// Get online device count from active heartbeat keys
 	onlineCount, err := h.getOnlineDeviceCount(ctx)
 	if err != nil {
-		response.InternalError(c, "Failed to get device count")
-		return
+		return nil, err
 	}
 	metrics.OnlineDeviceCount = onlineCount
 
@@ -278,18 +299,16 @@ func (h *PipelineHealthHandler) GetPipelineMetrics(c *gin.Context) {
 	metrics.TotalDeviceCount = totalCount
 
 	// Get message rate from Redis or calculate
-	metrics.MessageRate = h.getMessageRate(ctx)
+	metrics.MessageRate, metrics.KafkaLag = h.readSample(ctx)
 
 	// Get DLQ pending count
 	metrics.DLQPending = h.getDLQPendingCount(ctx)
 
-	// Get Kafka lag
-	metrics.KafkaLag = h.getAverageKafkaLag(ctx)
-
 	// Get command stats from database
 	h.getCommandStats(ctx, metrics)
 
-	response.Success(c, metrics)
+	h.cached = metrics
+	return metrics, nil
 }
 
 // getOnlineDeviceCount gets the count of online devices from Redis heartbeat keys
@@ -326,20 +345,34 @@ func (h *PipelineHealthHandler) getTotalDeviceCount(ctx context.Context) int {
 	return count
 }
 
-// getMessageRate gets the current message rate (messages per second)
-// Reads from pipeline:metrics:snapshot or estimates from recent activity
-func (h *PipelineHealthHandler) getMessageRate(ctx context.Context) float64 {
-	// Try to read from cached metrics snapshot
-	_, err := h.rdb.Get(ctx, "pipeline:metrics:snapshot").Result()
-	if err == nil {
-		// Parse snapshot if available
-		// For now, return estimated value
-		return 0.0
+func (h *PipelineHealthHandler) readSample(ctx context.Context) (*float64, *float64) {
+	raw, err := h.rdb.Get(ctx, "pipeline:metrics:snapshot").Bytes()
+	var sample struct {
+		Rate *float64  `json:"message_rate"`
+		Lag  *float64  `json:"kafka_lag"`
+		At   time.Time `json:"sample_time"`
 	}
-
-	// Estimate from recent message activity
-	// This is a placeholder - actual implementation would track incoming messages
-	return 0.0
+	if err == redis.Nil {
+		return nil, h.getAverageKafkaLag(ctx)
+	}
+	if err != nil || json.Unmarshal(raw, &sample) != nil {
+		return nil, nil
+	}
+	if !sample.At.IsZero() && (time.Since(sample.At) > 45*time.Second || time.Until(sample.At) > time.Minute) {
+		return nil, nil
+	}
+	if sample.Rate != nil && *sample.Rate < 0 {
+		sample.Rate = nil
+	}
+	if sample.Lag != nil && *sample.Lag < 0 {
+		sample.Lag = nil
+	}
+	// Only legacy producers omitted sample_time. A timed sample without lag
+	// means the current probe failed and must not inherit an old healthy value.
+	if sample.At.IsZero() && sample.Lag == nil {
+		sample.Lag = h.getAverageKafkaLag(ctx)
+	}
+	return sample.Rate, sample.Lag
 }
 
 // getDLQPendingCount gets the total number of messages in all DLQs
@@ -360,7 +393,7 @@ func (h *PipelineHealthHandler) getDLQPendingCount(ctx context.Context) int {
 }
 
 // getAverageKafkaLag gets the average Kafka consumer lag across all consumers
-func (h *PipelineHealthHandler) getAverageKafkaLag(ctx context.Context) float64 {
+func (h *PipelineHealthHandler) getAverageKafkaLag(ctx context.Context) *float64 {
 	totalLag := 0.0
 	count := 0
 
@@ -375,7 +408,7 @@ func (h *PipelineHealthHandler) getAverageKafkaLag(ctx context.Context) float64 
 		val, err := h.rdb.Get(ctx, key).Result()
 		if err == nil {
 			lag, parseErr := strconv.ParseFloat(val, 64)
-			if parseErr == nil {
+			if parseErr == nil && lag >= 0 && !math.IsInf(lag, 0) {
 				totalLag += lag
 				count++
 			}
@@ -383,106 +416,55 @@ func (h *PipelineHealthHandler) getAverageKafkaLag(ctx context.Context) float64 
 	}
 
 	if count == 0 {
-		return 0.0
+		return nil
 	}
-
-	return totalLag / float64(count)
+	avg := totalLag / float64(count)
+	return &avg
 }
 
-// getCommandSuccessRate gets the rate of successfully executed commands
-func (h *PipelineHealthHandler) getCommandSuccessRate(ctx context.Context) float64 {
-	// Read from command success/failure counters
-	failureKey := "pipeline:metrics:commands:failure"
-	successKey := "pipeline:metrics:commands:success"
-
-	failureVal, _ := h.rdb.Get(ctx, failureKey).Result()
-	successVal, _ := h.rdb.Get(ctx, successKey).Result()
-
-	failure, fErr := strconv.Atoi(failureVal)
-	success, sErr := strconv.Atoi(successVal)
-
-	if fErr != nil || sErr != nil {
-		return 100.0 // Return 100% if no data available
-	}
-
-	total := success + failure
-	if total == 0 {
-		return 100.0
-	}
-
-	return float64(success) / float64(total) * 100.0
-}
-
-// getCommandStats queries device_commands table for command statistics
 func (h *PipelineHealthHandler) getCommandStats(ctx context.Context, m *PipelineMetricsResponse) {
 	if h.db == nil {
-		m.CommandsSuccessRate = h.getCommandSuccessRate(ctx)
-		return
-	}
-
-	// Count commands by status in last 24h
-	rows, err := h.db.Query(ctx, `
-		SELECT status, COUNT(*) as cnt
-		FROM device_commands
-		WHERE created_at >= NOW() - INTERVAL '24 hours'
-		GROUP BY status`)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			m.CommandsSuccessRate = 100.0
-		} else {
-			m.CommandsSuccessRate = h.getCommandSuccessRate(ctx)
+		success, e1 := h.rdb.Get(ctx, "pipeline:metrics:commands:success").Int()
+		failure, e2 := h.rdb.Get(ctx, "pipeline:metrics:commands:failure").Int()
+		if e1 != nil || e2 != nil || success < 0 || failure < 0 {
+			return
 		}
-		return
-	}
-	defer rows.Close()
-
-	sent, acked, expired := 0, 0, 0
-	for rows.Next() {
-		var status string
-		var cnt int
-		if err := rows.Scan(&status, &cnt); err != nil {
-			continue
-		}
-		switch status {
-		case "success", "sent", "acknowledged", "queued", "pending", "executing":
-			sent += cnt
-			if status == "acknowledged" || status == "success" {
-				acked += cnt
-			}
-		case "failed":
-			sent += cnt
-		case "timeout":
-			sent += cnt
-		case "expired":
-			expired += cnt
-			sent += cnt
-		}
-	}
-
-	m.CommandsSent = sent
-	m.CommandsAcked = acked
-	m.CommandsExpired = expired
-
-	total := sent
-	if total == 0 {
-		m.CommandsSuccessRate = 100.0
+		m.CommandsSent = success + failure
+		m.CommandsAcked = success
 	} else {
-		m.CommandsSuccessRate = float64(acked) / float64(total) * 100.0
+		// Transport acknowledgement and verified device application are separate.
+		err := h.db.QueryRow(ctx, `SELECT count(*),
+ count(*) FILTER (WHERE status IN ('success','acknowledged','executing','submitted','applied','completed') OR acknowledged_at IS NOT NULL),
+ count(*) FILTER (WHERE status IN ('expired','timeout')),
+ count(*) FILTER (WHERE status IN ('applied','completed') OR (status='success' AND response_data->>'stage' IN ('applied','completed')))
+ FROM device_commands WHERE created_at>=now()-interval '24 hours'`).Scan(&m.CommandsSent, &m.CommandsAcked, &m.CommandsExpired, &m.CommandsApplied)
+		if err != nil {
+			return
+		}
+	}
+	if m.CommandsSent == 0 {
+		return
+	}
+	rate := float64(m.CommandsAcked) * 100 / float64(m.CommandsSent)
+	m.CommandsSuccessRate = &rate
+	if h.db != nil {
+		applied := float64(m.CommandsApplied) * 100 / float64(m.CommandsSent)
+		m.CommandsAppliedRate = &applied
 	}
 }
 
 // PingRedis returns PONG if Redis is reachable
 func (h *PipelineHealthHandler) PingRedis(c *gin.Context) {
 	ctx := c.Request.Context()
-	
+
 	result := h.rdb.Ping(ctx)
 	if result.Err() != nil {
 		response.InternalError(c, "Redis ping failed")
 		return
 	}
-	
+
 	response.Success(c, gin.H{
-		"status": "pong",
+		"status":  "pong",
 		"message": "Redis is healthy",
 	})
 }

@@ -92,61 +92,33 @@ func (p *PreconditionChecker) RecordOverride(ctx context.Context, sn, domain str
 // CheckStopped 检查设备是否处于停机状态（用于 requires_stopped 前置条件）
 // 从 Redis realtime:latest:{sn} 读取 work_state
 func (p *PreconditionChecker) CheckStopped(ctx context.Context, sn string) error {
-	workState, found := p.readWorkState(ctx, sn)
-	if !found {
-		// 无法读取 work_state，降级为放行（fail-open）
-		// 因为命令执行后设备会自然拒绝不适合当前状态的操作
-		return nil
-	}
-	// work_state == 0 通常表示停机/待机
-	if workState != 0 {
-		return NewCommandError(ErrRequiresStopped,
-			fmt.Sprintf("需要设备处于停机状态，当前工作状态: %d", workState),
-			409)
+	sys := controlGroup(p.controlSnapshot(ctx, sn), "sys", time.Now(), 5*time.Minute)
+	state, ok := sys["work_state"].(float64)
+	if !ok || state != 0 {
+		return NewCommandError(ErrRequiresStopped, "需要最新上报确认设备已停机", 409)
 	}
 	return nil
 }
 
-// CheckBmsOnline 检查 BMS 是否在线（用于 requires_bms_online 前置条件）
-// 从 Redis realtime 检查 BMS 数据是否存在且不过期
+// CheckBmsOnline requires fresh BMS link evidence. Inverter SOC and voltage
+// can remain available after the battery link drops.
 func (p *PreconditionChecker) CheckBmsOnline(ctx context.Context, sn string) error {
-	if p.cache == nil {
-		return NewCommandError(ErrBMSOffline, "缓存不可用，无法确认 BMS 在线状态", 503)
-	}
-
-	// 读取实时数据并检查 BMS 相关字段
-	rt := p.readRealtimeFlat(ctx, sn)
-	if rt == nil {
-		return NewCommandError(ErrBMSOffline, "无法读取设备实时数据", 503)
-	}
-
-	// BMS 在线的标志：存在 battery_soc 或 max_charge_current 等字段
-	bmsFields := []string{"battery_soc", "max_charge_current", "max_discharge_current", "battery_voltage"}
-	bmsDataFound := false
-	for _, field := range bmsFields {
-		if v, ok := rt[field]; ok && v != nil {
-			bmsDataFound = true
-			break
+	rt := p.controlSnapshot(ctx, sn)
+	now := time.Now()
+	bms := controlGroup(rt, "bms", now, 2*time.Minute)
+	if _, present := rt["bms_summary"]; present {
+		bms = controlGroup(rt, "bms_summary", now, 215*time.Second)
+		expires, _ := bms["expires_at"].(string)
+		deadline, err := time.Parse(time.RFC3339Nano, expires)
+		if err != nil || !deadline.After(now) || deadline.After(now.Add(215*time.Second)) {
+			bms = nil
 		}
 	}
-
-	if !bmsDataFound {
-		return NewCommandError(ErrBMSOffline, "BMS 数据不存在，BMS 可能离线", 503)
+	switch bms["bms_online"] {
+	case true, float64(1), "1", "online":
+		return nil
 	}
-
-	// 检查数据新鲜度：_updated_at 不应超过 2 分钟
-	if updatedAt, ok := rt["_updated_at"].(string); ok {
-		if t, err := time.Parse(time.RFC3339, updatedAt); err == nil {
-			age := time.Since(t).Seconds()
-			if age > 120 {
-				return NewCommandError(ErrBMSOffline,
-					fmt.Sprintf("BMS 数据已过期（%.0f秒前）", age),
-					503)
-			}
-		}
-	}
-
-	return nil
+	return NewCommandError(ErrBMSOffline, "BMS 未确认在线或数据已过期", 503)
 }
 
 // CheckActiveFault 检查设备是否有活动故障
@@ -226,10 +198,14 @@ func (p *PreconditionChecker) CheckRiskConfirmation(ctx context.Context, sn stri
 // CheckPrerequisites 综合前置条件检查（步骤5和步骤8）
 func (p *PreconditionChecker) CheckPrerequisites(ctx context.Context, sn, commandCode string, caps repository.CommandCapability) error {
 	// 步骤5: 设备在线检查
-	if caps.RequiresOnline {
+	if caps.RequiresOnline || requiresLiveServiceAction(commandCode) {
 		if err := p.CheckDeviceOnline(ctx, sn); err != nil {
 			return err
 		}
+	}
+
+	if err := p.checkACSample(ctx, sn, commandCode); err != nil {
+		return err
 	}
 
 	// 步骤5: requires_stopped 检查
@@ -328,13 +304,4 @@ func (p *PreconditionChecker) readRealtimeFlat(ctx context.Context, sn string) m
 	}
 
 	return result
-}
-
-// readWorkState 从实时数据读取 work_state
-func (p *PreconditionChecker) readWorkState(ctx context.Context, sn string) (int64, bool) {
-	rt := p.readRealtimeFlat(ctx, sn)
-	if rt == nil {
-		return 0, false
-	}
-	return getIntField(rt, "work_state")
 }

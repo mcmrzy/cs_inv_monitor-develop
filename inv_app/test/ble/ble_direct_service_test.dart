@@ -17,6 +17,8 @@ class MockBlePollingService extends Mock implements BlePollingService {}
 class MockStorageService extends Mock implements StorageServiceLike {}
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   setUpAll(() {
     // any(named: 'timeout') 匹配 Duration 需要 fallback 值
     registerFallbackValue(Duration.zero);

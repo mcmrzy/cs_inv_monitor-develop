@@ -15,6 +15,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTelemetryHistoryKeepsPartialGridSample(t *testing.T) {
+	pool := setupStationGridTestDB(t)
+	ctx := context.Background()
+	_, err := pool.Exec(ctx, `ALTER TABLE device_telemetry_3min
+		ADD COLUMN protocol_version int, ADD COLUMN quality_flags int,
+		ADD COLUMN data_hash text, ADD COLUMN raw_envelope jsonb,
+		ADD COLUMN ac_input_power real, ADD COLUMN ac_active_power real,
+		ADD COLUMN pv1_current real, ADD COLUMN pv2_current real,
+		ADD COLUMN pv1_power real, ADD COLUMN pv2_power real,
+		ADD COLUMN mos_temperature real, ADD COLUMN alarm_code bigint,
+		ADD COLUMN runtime_hours real, ADD COLUMN daily_load_energy real, ADD COLUMN total_load_energy real;
+		INSERT INTO device_telemetry_3min (device_sn,event_time,protocol_version,quality_flags,data_hash,ac_input_power,ac_active_power)
+		VALUES ('GRID-PARTIAL','2026-11-19T03:20:00Z',3,1,'grid-partial',1000,500)`)
+	require.NoError(t, err)
+	repo := NewDeviceRepository(pool, nil)
+	for _, granularity := range []string{"raw", "hour"} {
+		rows, err := repo.GetTelemetryPage(ctx, "GRID-PARTIAL", "2026-11-19T03:00:00Z", "2026-11-19T04:00:00Z", granularity, "UTC", false, 0, 10, nil)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		require.Equal(t, 1000.0, rows[0]["ac_input_power"])
+		require.Equal(t, 500.0, rows[0]["ac_active_power"])
+		require.Nil(t, rows[0]["mos_temperature"])
+	}
+}
+
 func TestTelemetryHistoryRepairsOmittedMappingsBeforeAggregation(t *testing.T) {
 	pool, cleanup := setupCommandTestDB(t)
 	defer cleanup()

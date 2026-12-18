@@ -4,7 +4,7 @@
  *  - P0-2: InstallTab 电池配置 upsert 载荷包含 profile_id + capacity_ah（后端硬校验）
  *  - P1-1: BmsTab 功率 W→kW（/1000）、容量 Ah 直接展示（不再 /10）
  */
-import { describe, it, expect, vi } from 'vitest'
+import { beforeEach, describe, it, expect, vi } from 'vitest'
 import { fireEvent, screen, waitFor } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
 import { server } from '@/test/mocks/server'
@@ -20,7 +20,96 @@ vi.mock('@/lib/echarts', () => ({
 const API_BASE = '/api/v1'
 const SN = 'INVCONTRACT01'
 
+beforeEach(() => {
+  server.use(
+    http.get(`${API_BASE}/devices/by-sn/${SN}/control-capabilities`, () => HttpResponse.json({ code: 0, data: [
+      { command_code: 'self_test', is_enabled: true, can_execute: true },
+      { command_code: 'fault_reset', is_enabled: true, can_execute: false, disabled_reason: 'permission_denied' },
+    ] })),
+    http.get(`${API_BASE}/devices/by-sn/${SN}`, ({ request }) => {
+      if (new URL(request.url).searchParams.get('include_service') !== 'true') return new HttpResponse(null, { status: 400 })
+      return HttpResponse.json({ code: 0, data: { device: { sn: SN, model: '3KU', firmware_esp: '0.6.14' },
+        diagnostics: { state: 'bms_fault', board: 'online', inverter: 'online', bms: 'offline',
+          timeline: [{ created_at: '2026-11-03T03:00:01Z', event_type: 'factory_test', detail: '出厂测试 PASS' }],
+          upgrades: [{ created_at: '2026-11-04T03:00:01Z', status: 'failed', version: '0.6.15' }] } } })
+    }),
+    http.get(`${API_BASE}/devices/by-sn/${SN}/lifecycle`, () => HttpResponse.json({ code: 0, data: { items: [], total: 0 } })),
+    http.get(`${API_BASE}/devices/by-sn/${SN}/realtime`, () => HttpResponse.json({ code: 0, data: {
+      online: true, data_time: new Date().toISOString(), realtime: { ac_output_voltage: 230 },
+    } })),
+  )
+})
+
 describe('DiagnosticsTab 命令契约（P0-1）', () => {
+  it('自检投递不确定时锁定操作，只查询原设备和原任务直至确认', async () => {
+    let sent = 0
+    let polls = 0
+    server.use(
+      http.get(`${API_BASE}/devices/by-sn/${SN}/control-state`, () => HttpResponse.json({ code: 0, data: {} })),
+      http.post(`${API_BASE}/devices/by-sn/${SN}/control`, () => {
+        sent++
+        return HttpResponse.json({ code: 503, reject_code: 'DELIVERY_UNKNOWN', task_id: 'original' }, { status: 503 })
+      }),
+      http.get(`${API_BASE}/devices/by-sn/${SN}/commands`, ({ request }) => {
+        const query = new URL(request.url).searchParams
+        const receipt = query.get('task_id') === 'original' && query.get('page_size') === '1'
+        if (receipt) polls++
+        const items = receipt ? [
+          { task_id: 'original', device_sn: 'other', status: 'failed' },
+          { task_id: 'original', device_sn: SN, status: polls > 1 ? 'completed' : 'pending' },
+        ] : []
+        return HttpResponse.json({ code: 0, data: { items, total: items.length } })
+      }),
+    )
+    renderAsAdmin(<DiagnosticsTab sn={SN} />)
+    const button = await screen.findByRole('button', { name: /执行自检/ })
+    await waitFor(() => expect(button).toBeEnabled())
+    fireEvent.click(button)
+    fireEvent.click(button)
+    await waitFor(() => expect(polls).toBe(1))
+    expect(button).toBeDisabled()
+    expect(await screen.findByText(/正在查询原任务 original/)).toBeInTheDocument()
+    await waitFor(() => expect(button).toBeEnabled(), { timeout: 4500 })
+    expect(polls).toBe(2)
+    expect(sent).toBe(1)
+    expect(await screen.findByText(/original.*已确认生效/)).toBeInTheDocument()
+  })
+
+  it('实际发送前重新获取能力，已被禁用的自检不会发出', async () => {
+    let allowed = true
+    let sent = 0
+    server.use(
+      http.get(`${API_BASE}/devices/by-sn/${SN}/control-capabilities`, () => HttpResponse.json({ code: 0, data: [
+        { command_code: 'self_test', is_enabled: true, can_execute: allowed, disabled_reason: allowed ? undefined : 'offline' },
+      ] })),
+      http.get(`${API_BASE}/devices/by-sn/${SN}/control-state`, () => HttpResponse.json({ code: 0, data: {} })),
+      http.get(`${API_BASE}/devices/by-sn/${SN}/commands`, () => HttpResponse.json({ code: 0, data: { items: [], total: 0 } })),
+      http.post(`${API_BASE}/devices/by-sn/${SN}/control`, () => {
+        sent++
+        return HttpResponse.json({ code: 0, data: { task_id: 'unexpected' } })
+      }),
+    )
+    renderAsAdmin(<DiagnosticsTab sn={SN} />)
+    const button = await screen.findByRole('button', { name: /执行自检/ })
+    await waitFor(() => expect(button).toBeEnabled())
+    allowed = false
+    fireEvent.click(button)
+    await waitFor(() => expect(button).toBeDisabled())
+    await screen.findByText(/设备离线/)
+    expect(sent).toBe(0)
+  })
+
+  it('shows service milestones and disables commands when the board is offline despite synced configuration', async () => {
+    server.use(
+      http.get(`${API_BASE}/devices/by-sn/${SN}/control-state`, () => HttpResponse.json({ code: 0, data: { sync_status: 'in_sync' } })),
+      http.get(`${API_BASE}/devices/by-sn/${SN}/realtime`, () => HttpResponse.json({ code: 0, data: { online: false } })),
+    )
+    renderAsAdmin(<DiagnosticsTab sn={SN} />)
+    expect(await screen.findByText('出厂测试 PASS')).toBeInTheDocument()
+    expect(screen.getByText('0.6.15')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /执行自检/ })).toBeDisabled()
+  })
+
   it('自检命令载荷为 { command: "self_test", params: {} }', async () => {
     const bodies: Record<string, unknown>[] = []
     server.use(
@@ -177,8 +266,9 @@ describe('DiagnosticsTab 命令记录字段映射（P1-2）', () => {
 
     // 命令名不再空白（旧实现读 command_code 恒为 undefined）
     expect(await screen.findByText('self_test')).toBeInTheDocument()
-    // 状态本地化
-    expect(await screen.findByText('成功')).toBeInTheDocument()
+    // A legacy success has no explicit submission or application stage.
+    expect(await screen.findByText('结果未知')).toBeInTheDocument()
+    expect(screen.queryByText('已确认生效')).not.toBeInTheDocument()
     // 响应列取 result_message
     expect(await screen.findByText('自检完成')).toBeInTheDocument()
     // 时间列不再恒为 '-'

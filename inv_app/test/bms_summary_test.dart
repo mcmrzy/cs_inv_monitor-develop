@@ -45,6 +45,32 @@ Map<String, dynamic> summaryFixture() => {
     };
 
 void main() {
+  test('panel protocols, 32 slots, SOC 25.5 and summary-only batteries', () {
+    for (final protocol in ['PYLON', 'JBD A14', 'CSERGY']) {
+      final s = BmsSummary.fromJson({
+        'layout': 1, 'protocol': protocol, 'age_ms': 12, 'bms_online': 1,
+        'voltage': 51.234, 'soc': 25.5, 'soc_raw': 255, 'vendor_warning': 1,
+        'cell_voltages': protocol == 'PYLON' ? [] : List.filled(32, 3300),
+      });
+      expect(s.online, isTrue);
+      expect(s.installed, isTrue);
+      expect(s.warningKeys, isEmpty);
+      expect(s.cellVoltages.length, protocol == 'PYLON' ? 0 : 32);
+      expect(BmsSummary.fromJson(s.toJson()).vendorWarning, 1);
+      expect(BmsSummary.fromJson({...s.toJson(), 'age_ms': 5000}).online, isFalse);
+    }
+  });
+  test('server expiry preserves reported BMS link and rejects stale readings', () {
+    final summary = BmsSummary.fromJson({
+      ...summaryFixture(),
+      'bms_online': 0,
+      'reported_bms_online': 1,
+      'soc': null,
+    });
+    expect(summary.online, isTrue);
+    expect(summary.onlineAt(DateTime.utc(2026, 10, 8, 0, 5, 31)), isFalse);
+    expect(summary.soc, isNull);
+  });
   test('unsupported layout and missing essential live metadata are unknown',
       () {
     for (final override in [

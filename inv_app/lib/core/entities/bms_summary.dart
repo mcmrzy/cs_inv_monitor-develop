@@ -1,7 +1,13 @@
 import 'package:equatable/equatable.dart';
 
-/// Decoded ARM CMD08 layout 0. Engineering values are already scaled upstream.
+/// Decoded CMD08 (0) or panel BMS (1), already in engineering units.
 class BmsSummary extends Equatable {
+  final String? protocol;
+  final int? vendorWarning, vendorProtection;
+  final double? chargeLimitV, dischargeLimitV, chargeLimitA, dischargeLimitA;
+  final bool? chargeAllowed, dischargeAllowed;
+  bool get isPanel => layout == 1 && const {'PYLON', 'JBD A14', 'CSERGY'}.contains(protocol);
+  bool get installed => isPanel || (layout == 0 && (batteryCount ?? 0) > 0);
   final int? layout;
   final int? bmsOnline;
   final int? batteryCount;
@@ -22,7 +28,16 @@ class BmsSummary extends Equatable {
 
   BmsSummary.fromJson(Map<String, dynamic> json)
       : layout = _int(json['layout']),
-        bmsOnline = _int(json['bms_online']),
+        protocol = json['protocol'] is String ? json['protocol'] as String : null,
+        vendorWarning = _int(json['vendor_warning']),
+        vendorProtection = _int(json['vendor_protection']),
+        chargeLimitV = _positive(json['charge_limit_v']),
+        dischargeLimitV = _positive(json['discharge_limit_v']),
+        chargeLimitA = _positive(json['charge_limit_a']),
+        dischargeLimitA = _positive(json['discharge_limit_a']),
+        chargeAllowed = json['charge_allowed'] is bool ? json['charge_allowed'] as bool : null,
+        dischargeAllowed = json['discharge_allowed'] is bool ? json['discharge_allowed'] as bool : null,
+        bmsOnline = _int(json['reported_bms_online']) ?? _int(json['bms_online']),
         batteryCount = _int(json['battery_count']),
         voltage = _double(json['voltage']),
         current = _double(json['current']),
@@ -31,11 +46,16 @@ class BmsSummary extends Equatable {
         capacityRemain = _double(json['capacity_remain']),
         capacityFull = _double(json['capacity_full']),
         capacityDesign = _double(json['capacity_design']),
-        warningFlag = _int(json['warning_flag']),
-        protectionFlag = _int(json['protection_flag']),
-        statusFaultFlag = _int(json['status_fault_flag']),
-        balanceStatus = _int(json['balance_status']),
-        cellVoltages = _slots(json['cell_voltages'], 16, zeroMissing: true),
+        warningFlag = json['layout'] == 1 ? null : _int(json['warning_flag']),
+        protectionFlag = json['layout'] == 1 ? null : _int(json['protection_flag']),
+        statusFaultFlag = json['layout'] == 1 ? null : _int(json['status_fault_flag']),
+        balanceStatus = json['layout'] == 1 ? null : _int(json['balance_status']),
+        cellVoltages = _slots(json['cell_voltages'],
+            json['layout'] == 1
+                ? (json['cell_voltages'] is List ? (json['cell_voltages'] as List).length.clamp(0, 32) : 0)
+                : 16,
+            zeroMissing: true,
+        ),
         cellTemperatures = _slots(json['cell_temperatures'], 4),
         cycleCount = _int(json['cycle_count']),
         maxCellVoltage = _positive(json['max_cell_voltage']),
@@ -110,6 +130,14 @@ class BmsSummary extends Equatable {
 
   /// Null distinguishes an unknown link state from an explicit offline sample.
   bool? get online {
+    if (isPanel) {
+      if (bmsOnline == 0 || (ageMs != null && ageMs! >= 5000)) return false;
+      if (ageMs == null || ageMs! < 0 || voltage == null || voltage! <= 0 ||
+          soc == null || soc! < 0 || soc! > 100) {
+        return null;
+      }
+      return bmsOnline == 1 ? true : null;
+    }
     if (bmsOnline == 0 ||
         batteryCount == 0 ||
         socRaw == 255 ||
@@ -200,6 +228,17 @@ class BmsSummary extends Equatable {
 
   Map<String, dynamic> toJson() => {
         'layout': layout,
+        if (isPanel) ...{
+          'protocol': protocol,
+          'vendor_warning': vendorWarning,
+          'vendor_protection': vendorProtection,
+          'charge_limit_v': chargeLimitV,
+          'discharge_limit_v': dischargeLimitV,
+          'charge_limit_a': chargeLimitA,
+          'discharge_limit_a': dischargeLimitA,
+          'charge_allowed': chargeAllowed,
+          'discharge_allowed': dischargeAllowed,
+        },
         'bms_online': bmsOnline,
         'battery_count': batteryCount,
         'voltage': voltage,

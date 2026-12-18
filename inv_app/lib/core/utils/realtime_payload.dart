@@ -160,3 +160,12 @@ bool deviceCloudOnline(Map<String, dynamic> data) {
       data['device'] is Map ? (data['device'] as Map)['status'] : null;
   return status == 1 || status == 2;
 }
+
+DateTime? telemetryTime(Object? value) {
+  final epoch = value is num ? value : num.tryParse('$value');
+  if (epoch == null) return DateTime.tryParse('$value');
+  if (!epoch.isFinite || epoch <= 0) return null;
+  final millis = epoch >= 1e12 ? epoch : epoch * 1000;
+  if (millis > 8640000000000000) return null;
+  return DateTime.fromMillisecondsSinceEpoch(millis.round(), isUtc: true);
+}

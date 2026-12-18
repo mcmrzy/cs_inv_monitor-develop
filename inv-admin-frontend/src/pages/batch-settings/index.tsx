@@ -17,9 +17,10 @@ import StatusBadge from '@/components/StatusBadge'
 import { formatInTimezone } from '@/utils/timezone'
 import useTimezoneStore from '@/stores/timezoneStore'
 import useTranslation from '@/hooks/useTranslation'
+import BatchResults from '@/components/BatchResults'
 import QueryErrorAlert from '@/components/QueryErrorAlert'
 import { commandErrorDetail } from '../remote-settings/controlContract'
-import { commonBatchFields, executeDeviceSettings, isBatchValueValid, loadBatchTarget, type BatchTarget, type DeviceBatchResult, type SettingValue } from './remoteBatch'
+import { commonBatchFields, executeDeviceSettings, retryableSettings, isBatchValueValid, loadBatchTarget, type BatchTarget, type DeviceBatchResult, type SettingValue } from './remoteBatch'
 
 const { Title, Text } = Typography
 
@@ -87,6 +88,7 @@ const BatchSettingsPage: React.FC = () => {
   const [executing, setExecuting] = useState(false)
   const [executeProgress, setExecuteProgress] = useState(0)
   const [executeResults, setExecuteResults] = useState<DeviceBatchResult[]>([])
+  const [retryTargets, setRetryTargets] = useState<string[]>([])
   const [executeDone, setExecuteDone] = useState(false)
   const execution = useRef<AbortController | null>(null)
   useEffect(() => () => execution.current?.abort(), [])
@@ -218,6 +220,16 @@ const BatchSettingsPage: React.FC = () => {
 
   /* ---------- 执行逻辑 ---------- */
 
+  const retryCandidates = executeResults.filter(retryableSettings).map((row) => row.sn)
+  const reopenPreview = () => {
+    const targets = retryTargets.filter((sn) => retryCandidates.includes(sn) && allDevices.some((d) => d.sn === sn))
+    if (!targets.length || executing || !canControlDevices) return
+    setSelectedDeviceSns(targets)
+    setEnabledParams(Object.fromEntries(executeResults.find((row) => row.sn === targets[0])!.tasks.map((task) => [task.key, true])))
+    setRetryTargets([])
+    setCurrentStep(1)
+  }
+
   const handleExecute = async () => {
     if (execution.current || !canProceedStep1 || !canControlDevices) return
     const controller = new AbortController()
@@ -259,6 +271,7 @@ const BatchSettingsPage: React.FC = () => {
     setExecuting(true)
     setExecuteProgress(0)
     setExecuteResults([])
+    setRetryTargets([])
     setExecuteDone(false)
     setCurrentStep(2)
 
@@ -603,44 +616,28 @@ const BatchSettingsPage: React.FC = () => {
       {executeResults.length > 0 && (
         <div style={{ marginTop: 24 }}>
           <Text strong style={{ display: 'block', marginBottom: 8 }}>{t('batch.executeResult')}:</Text>
-          <Table
-            rowKey="sn"
-            size="small"
-            pagination={false}
-            dataSource={executeResults}
-            columns={[
-              { title: t('batch.resultDeviceSN'), dataIndex: 'sn', key: 'sn', width: 160 },
-              {
-                title: t('batch.resultStatus'),
-                dataIndex: 'status',
-                key: 'status',
-                width: 140,
-                render: (status: DeviceBatchResult['status']) => (
-                  <Tag color={status === 'applied' ? 'success' : status === 'failed' ? 'error' : 'warning'}>
-                    {t(`batch.device.${status}`)}
-                  </Tag>
-                ),
-              },
-              {
-                title: t('batch.resultMessage'),
-                key: 'tasks',
-                render: (_, result) => (
-                  <Space direction="vertical" size={4}>
-                    {result.tasks.map((task) => (
-                      <Space key={task.key} wrap>
-                        <Text>{fieldLabel(task.key)} · {t(`batch.task.${task.state}`)}</Text>
-                        <Text type="secondary">{t('remote.targetValue')} · {formatValue(task.key, paramValues[task.key])}</Text>
-                        {task.reported !== undefined &&
-                          <Text type="secondary">{t('batch.reportedValue')} · {formatValue(task.key, task.reported)}</Text>}
-                        {task.taskId && <Text copyable>{task.taskId}</Text>}
-                        {task.message && <Text type="secondary">{task.message}</Text>}
-                      </Space>
-                    ))}
-                  </Space>
-                ),
-              },
-            ]}
-            scroll={{ x: 500 }}
+          {executeDone && canControlDevices && retryCandidates.length > 0 && (
+            <Space wrap style={{ marginBottom: 12 }}>
+              <Select mode="multiple" style={{ minWidth: 240 }} maxTagCount={3}
+                placeholder={t('dev.selectRejected')} value={retryTargets} onChange={setRetryTargets}
+                options={retryCandidates.map((sn) => ({ label: sn, value: sn }))} />
+              <Button disabled={!retryTargets.length} onClick={reopenPreview}>{t('dev.retryPreview')}</Button>
+            </Space>
+          )}
+          <BatchResults
+            name="settings"
+            busy={executing}
+            rows={executeResults.flatMap((result) => result.tasks.map((task) => ({
+              sn: result.sn,
+              action: fieldLabel(task.key),
+              state: task.state,
+              taskId: task.taskId,
+              detail: [
+                t('remote.targetValue') + ' · ' + formatValue(task.key, paramValues[task.key]),
+                task.reported !== undefined && t('batch.reportedValue') + ' · ' + formatValue(task.key, task.reported),
+                task.message,
+              ].filter(Boolean).join(' / '),
+            })))}
           />
         </div>
       )}

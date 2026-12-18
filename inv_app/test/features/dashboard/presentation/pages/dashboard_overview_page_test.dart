@@ -7,6 +7,8 @@ import 'package:inv_app/core/theme/csergy_assets.dart';
 import 'package:inv_app/features/dashboard/domain/entities/dashboard_data.dart';
 import 'package:inv_app/features/dashboard/presentation/bloc/dashboard_bloc.dart';
 import 'package:inv_app/features/dashboard/presentation/pages/dashboard_overview_page.dart';
+import 'package:inv_app/features/dashboard/presentation/widgets/device_distribution_chart.dart';
+import 'package:inv_app/features/dashboard/presentation/widgets/hero_energy_card.dart';
 import 'package:inv_app/l10n/app_localizations.dart';
 import 'package:mocktail/mocktail.dart';
 
@@ -115,6 +117,30 @@ void main() {
       CsergyAssets.xiaoshuoOffline,
     );
     expect(find.byKey(const Key('dashboard-generic-error')), findsNothing);
+  });
+
+  testWidgets('unavailable energy never displays a zero-generation card',
+      (tester) async {
+    final l10n = await AppLocalizations.delegate.load(const Locale('en', 'US'));
+    whenListen(
+      dashboardBloc,
+      const Stream<DashboardState>.empty(),
+      initialState: cachedState.copyWith(
+        data: cachedState.data.copyWith(isFromCache: false),
+        failedSections: {DashboardSection.statistics, DashboardSection.alarms},
+      ),
+    );
+
+    await pumpApp(
+      tester,
+      const DashboardOverviewPage(),
+      dashboardBloc: dashboardBloc,
+      locale: const Locale('en', 'US'),
+    );
+
+    expect(find.widgetWithText(ListTile, l10n.todayGeneration), findsOneWidget);
+    expect(find.byType(HeroEnergyCard), findsNothing);
+    expect(find.byType(DeviceDistributionChart), findsOneWidget);
   });
 
   testWidgets('online request failure remains a generic error', (tester) async {

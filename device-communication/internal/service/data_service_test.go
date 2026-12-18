@@ -62,7 +62,7 @@ func TestDataService_HandleCmdResult_AlreadyHasSN(t *testing.T) {
 	payload := []byte(`{"sn":"SN002","task_id":"task_1","result":"success"}`)
 	service.HandleCmdResult("SN001", payload)
 
-	assert.Equal(t, "SN002", received["sn"])
+	assert.Equal(t, "SN001", received["sn"])
 }
 
 func TestDataService_HandleCmdResult_EmptyAPIServer(t *testing.T) {
@@ -375,6 +375,9 @@ func TestDataService_QueueCommand_PersistsEntry(t *testing.T) {
 	rdb, _ := newTestRedis(t)
 	service := NewDataService(nil, nil, mqtt.NewHub(nil), rdb, "", "")
 
+	for _, action := range []string{"restart", "self_test", "fault_reset"} {
+		require.ErrorContains(t, service.QueueCommand("SN001", action, nil), "live validation")
+	}
 	err := service.QueueCommand("SN001", "ota_upgrade", []byte(`{"action":"ota_upgrade","version":"1.2.3"}`))
 	assert.NoError(t, err)
 

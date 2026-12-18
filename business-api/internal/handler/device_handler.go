@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"inv-api-server/internal/middleware"
 	"inv-api-server/internal/model"
@@ -97,7 +98,12 @@ func parseDeviceListParams(c *gin.Context) (repository.DeviceListParams, error) 
 		return repository.DeviceListParams{}, err
 	}
 
+	issue := c.Query("issue")
+	if issue != "" && repository.DeviceIssueClause(issue) == "" {
+		return repository.DeviceListParams{}, fmt.Errorf("invalid device issue")
+	}
 	return repository.DeviceListParams{
+		Issue:           issue,
 		UserID:          userID,
 		StationID:       stationID,
 		Status:          status,
@@ -141,6 +147,7 @@ func (h *DeviceHandler) List(c *gin.Context) {
 		if rtData != nil {
 			enrichDeviceWithRealtime(device, rtData)
 		}
+		device.Diagnostics = diagnose(rtData, device, time.Now())
 	}
 
 	response.Page(c, devices, total, params.Page, params.PageSize)
@@ -177,13 +184,11 @@ func (h *DeviceHandler) GetDetail(c *gin.Context) {
 	realtimeData, _ := h.deviceService.GetRealtimeData(c.Request.Context(), sn)
 
 	// 判断在线状态：status=1(在线) 或 status=2(故障) 都表示设备在线
-	// 优先使用 Redis 实时标记，仅在 Redis 明确说离线时才覆盖
+	// 优先使用实时接口汇总的心跳与设备状态
 	online := device.Status == 1 || device.Status == 2
 	if realtimeData != nil {
 		if rtOnline, ok := realtimeData["online"].(bool); ok {
-			if !rtOnline {
-				online = false
-			}
+			online = rtOnline
 		}
 
 		// 从嵌套的 info 对象读取设备信息（支持 {"info": {...}} 和 {"info": {"data": {...}}} 两种格式）
@@ -268,7 +273,12 @@ func (h *DeviceHandler) GetDetail(c *gin.Context) {
 		}
 	}
 
+	diag := diagnose(realtimeData, device, time.Now())
+	if c.Query("include_service") == "true" {
+		h.addServiceHistory(c, sn, diag)
+	}
 	result := map[string]interface{}{
+		"diagnostics":   diag,
 		"device":        device,
 		"realtime_data": realtimeData,
 		"load_percent":  loadPercent,

@@ -295,7 +295,14 @@ class AppRouter {
         pageBuilder: (context, state) {
           final sn = state.pathParameters['sn']!;
 
-          return _slidePage(state, DeviceRealtimePage(sn: sn, type: 'inv'));
+          return _slidePage(
+            state,
+            DeviceRealtimePage(
+              sn: sn,
+              type: 'inv',
+              openRemoteSettings: state.uri.queryParameters['view'] == 'remote',
+            ),
+          );
         },
       ),
       GoRoute(
@@ -304,7 +311,13 @@ class AppRouter {
         pageBuilder: (context, state) {
           final sn = state.pathParameters['sn']!;
 
-          return _slidePage(state, DeviceControlPageWrapper(deviceSN: sn));
+          return _slidePage(
+            state,
+            DeviceControlPageWrapper(
+              deviceSN: sn,
+              showEnergyPlan: state.uri.queryParameters['tab'] == 'energy',
+            ),
+          );
         },
       ),
       GoRoute(
@@ -332,11 +345,12 @@ class AppRouter {
           final sn = state.pathParameters['sn']!;
 
           return _slidePage(
-              state,
-              DeviceTelemetryHistoryPage(
-                  sn: sn,
-                  timezone:
-                      state.uri.queryParameters['tz'] ?? 'Asia/Shanghai',),);
+            state,
+            DeviceTelemetryHistoryPage(
+              sn: sn,
+              timezone: state.uri.queryParameters['tz'] ?? 'Asia/Shanghai',
+            ),
+          );
         },
       ),
       // 储能 BMS 页（必须在 /device/:sn 之后声明，路径更具体者先匹配的规则见 :264 注释）
@@ -383,8 +397,10 @@ class AppRouter {
       GoRoute(
         path: '/wifi-config',
         name: 'wifiConfig',
-        pageBuilder: (context, state) =>
-            _slidePage(state, const WifiConfigPage()),
+        pageBuilder: (context, state) => _slidePage(
+          state,
+          WifiConfigPage(expectedSn: state.uri.queryParameters['sn']),
+        ),
       ),
       GoRoute(
         path: '/local-mode',
@@ -439,8 +455,13 @@ class AppRouter {
       GoRoute(
         path: '/offline-mode-settings',
         name: 'offlineModeSettings',
-        pageBuilder: (context, state) =>
-            _slidePage(state, const OfflineModeSettingsPage()),
+        pageBuilder: (context, state) => _slidePage(
+          state,
+          OfflineModeSettingsPage(
+            expectedSn: state.uri.queryParameters['sn'],
+            expectedModel: state.uri.queryParameters['model'],
+          ),
+        ),
       ),
       GoRoute(
         path: '/edit-profile',
@@ -639,7 +660,10 @@ class AppRouter {
           final sn = state.uri.queryParameters['sn'];
           return _slidePage(
             state,
-            FirmwareLibraryPage(initialSn: sn),
+            FirmwareLibraryPage(
+              initialSn: sn,
+              deviceHistory: state.uri.queryParameters['history'] == '1',
+            ),
           );
         },
       ),

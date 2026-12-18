@@ -1,5 +1,5 @@
 import { afterEach, describe, it, expect, vi } from 'vitest'
-import { screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { renderAsAdmin } from '@/test/test-utils'
 import { deviceApi } from '@/services/deviceApi'
 import DevicesPage from './index'
@@ -7,6 +7,33 @@ import { buildBatchOtaDeepLink } from './index'
 
 describe('DevicesPage', () => {
   afterEach(() => vi.restoreAllMocks())
+
+  it('行内重启先确认设备，按原任务查询，未确认时不显示生效', async () => {
+    const sn = 'INV-RESTART'
+    vi.spyOn(deviceApi, 'getDevices').mockResolvedValue({
+      data: { code: 0, data: { items: [{ sn, status: 1 }], total: 1 } },
+    } as any)
+    vi.spyOn(deviceApi, 'getControlCapabilities').mockResolvedValue({
+      data: { code: 0, data: [{ command_code: 'restart', is_enabled: true, can_execute: true }] },
+    } as any)
+    const send = vi.spyOn(deviceApi, 'sendCommand').mockRejectedValue({
+      response: { status: 503, data: { reject_code: 'DELIVERY_UNKNOWN', task_id: 'restart-123' } },
+    })
+    const read = vi.spyOn(deviceApi, 'getCommands').mockResolvedValue({
+      data: { code: 0, data: { items: [{ device_sn: sn, task_id: 'restart-123', status: 'success' }], total: 1 } },
+    } as any)
+    renderAsAdmin(<DevicesPage />)
+    const row = (await screen.findByText(sn)).closest('tr')!
+    fireEvent.mouseEnter(within(row).getByRole('button', { name: /更\s*多/ }))
+    fireEvent.click(await screen.findByText('重启设备'))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText(sn)).toBeInTheDocument()
+    expect(send).not.toHaveBeenCalled()
+    fireEvent.click(within(dialog).getByRole('button', { name: '确认重启' }))
+    expect(await screen.findByText(/restart-123.*结果未知/)).toBeInTheDocument()
+    expect(send).toHaveBeenCalledExactlyOnceWith(sn, { command: 'restart', params: {} })
+    expect(read).toHaveBeenCalledWith(sn, { task_id: 'restart-123', page_size: 1 })
+  })
 
   it('shows the current owner and distinguishes unbound devices from owners without a nickname', async () => {
     vi.spyOn(deviceApi, 'getDevices').mockResolvedValue({
@@ -52,6 +79,16 @@ describe('DevicesPage', () => {
 
     expect(await screen.findByText('添加设备')).toBeInTheDocument()
     expect(screen.getByText('绑定设备')).toBeInTheDocument()
+  })
+
+  it('passes diagnostic filters to the server and resets the page', async () => {
+    const list = vi.spyOn(deviceApi, 'getDevices')
+    renderAsAdmin(<DevicesPage />)
+    const filter = await screen.findByRole('button', { name: '最新升级失败' })
+    fireEvent.click(filter)
+    await waitFor(() => expect(list).toHaveBeenCalledWith(expect.objectContaining({ issue: 'ota_failed', page: 1 })))
+    fireEvent.click(filter)
+    await waitFor(() => expect(list.mock.lastCall?.[0].issue).toBeUndefined())
   })
 
   it('renders search form controls', async () => {

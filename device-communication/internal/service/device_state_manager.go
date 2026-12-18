@@ -101,7 +101,7 @@ type HealthMetrics struct {
 // GetHealthMetrics returns the current health metrics for the /health endpoint.
 func (m *DeviceStateManager) GetHealthMetrics(ctx context.Context) HealthMetrics {
 	// Calculate Kafka consumer lag (total across all partitions)
-	var kafkaLag int64
+	kafkaLag := int64(-1)
 	if m.rdb != nil {
 		// Read lag from Redis keys written by consumers (optional)
 		if lag, err := m.rdb.Get(ctx, "pipeline:kafka:lag:total").Int64(); err == nil {
